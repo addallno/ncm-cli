@@ -219,20 +219,25 @@ pub async fn download_audio(
     }
 
     let tmp = append_ext(dest_base, "part");
-    let mut file = std::fs::File::create(&tmp).map_err(|e| format!("创建临时文件失败: {e}"))?;
+    // tokio::fs：写盘走内部 spawn_blocking，不阻塞轮询线程（原先 std::fs 同步写
+    // 在 buffer_unordered 单线程上，一个任务写盘会卡住其余并发任务）
+    let mut file = tokio::fs::File::create(&tmp)
+        .await
+        .map_err(|e| format!("创建临时文件失败: {e}"))?;
     let mut stream = resp.bytes_stream();
     let mut done: u64 = 0;
-    use std::io::Write;
+    use tokio::io::AsyncWriteExt;
 
     let result: Result<(), String> = async {
         while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
             let chunk = chunk.map_err(|e| format!("下载异常: {e}"))?;
             file.write_all(&chunk)
+                .await
                 .map_err(|e| format!("写盘失败: {e}"))?;
             done += chunk.len() as u64;
             on_progress(done, total);
         }
-        file.flush().map_err(|e| format!("写盘失败: {e}"))?;
+        file.flush().await.map_err(|e| format!("写盘失败: {e}"))?;
         Ok(())
     }
     .await;
@@ -284,7 +289,7 @@ pub async fn download_audio(
     }
 
     let final_path = append_ext(dest_base, ext);
-    std::fs::rename(&tmp, &final_path).map_err(|e| {
+    tokio::fs::rename(&tmp, &final_path).await.map_err(|e| {
         // rename 失败清掉 .part 防残留
         let _ = std::fs::remove_file(&tmp);
         format!("落盘失败: {e}")

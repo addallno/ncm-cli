@@ -295,14 +295,23 @@ impl Ncm {
             .collect())
     }
 
-    /// 单曲详情（按 BATCH 分批）
+    /// 单曲详情（按 BATCH 分批，批间 buffered 并发——300 首 2 批 1 RTT，原先串行 2 RTT）
     pub async fn song_detail(&self, ids: &[u64]) -> Result<Vec<Value>> {
+        use futures_util::StreamExt;
+        // 先序列化各批（闭包外算完，避免在 async 块里做同步序列化）
+        let chunks: Vec<String> = ids
+            .chunks(BATCH)
+            .map(serde_json::to_string)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let fetches = chunks.into_iter().map(|ids_json| async move {
+            self.get_json("/api/song/detail", &[("ids", ids_json)])
+                .await
+        });
+        // buffered(6)：保序 + 最多 6 批在途（BATCH=200 → 单次最多 1200 首并发）
+        let mut stream = futures_util::stream::iter(fetches).buffered(6);
         let mut songs = Vec::new();
-        for chunk in ids.chunks(BATCH) {
-            let ids_json = serde_json::to_string(chunk)?;
-            let data = self
-                .get_json("/api/song/detail", &[("ids", ids_json)])
-                .await?;
+        while let Some(res) = stream.next().await {
+            let data = res?;
             if let Some(arr) = data["songs"].as_array() {
                 songs.extend_from_slice(arr);
             }
