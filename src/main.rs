@@ -3118,6 +3118,10 @@ async fn run(cli: Cli) -> Result<i32> {
                     // 重建 overlay / 键盘接管 / guard（绑定新 socket）
                     #[cfg(unix)]
                     {
+                        // 先中止旧 overlay（绑旧 socket）：防其未及时自停与新任务双写 stdout
+                        if let Some(old) = overlay.take() {
+                            old.abort();
+                        }
                         overlay = if want_lyric {
                             let disp = player::DisplayCfg {
                                 heart_sym: config::play_heart_symbol(),
@@ -3201,7 +3205,15 @@ async fn run(cli: Cli) -> Result<i32> {
                     .await;
                 }
             }
-            if overlay.is_some() && std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+            // 先中止 overlay 再清行：否则清完可能被它下一帧补画（与 clear 竞态）
+            let had_overlay = overlay.is_some();
+            #[cfg(unix)]
+            if let Some(h) = overlay.take() {
+                h.abort();
+            }
+            #[cfg(not(unix))]
+            let _ = &overlay;
+            if had_overlay && std::io::IsTerminal::is_terminal(&std::io::stderr()) {
                 player::clear_overlay_rows();
             }
             player::cleanup_socket(&sock);
