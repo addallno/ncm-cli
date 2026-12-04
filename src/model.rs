@@ -196,6 +196,7 @@ pub async fn resolve_target(
     ncm: &Ncm,
     target: &str,
     prefer_artist: bool,
+    limit: usize, // >0 时歌单拉取先截 id（play -n 下沉；单曲/下载传 0 全量）
 ) -> Result<(Vec<Value>, String)> {
     let (kind, id, explicit) = parse_target(target)?;
     let kind = if !explicit && prefer_artist {
@@ -203,18 +204,19 @@ pub async fn resolve_target(
     } else {
         kind
     };
-    resolve_kind(ncm, kind, &id).await
+    resolve_kind(ncm, kind, &id, limit).await
 }
 
 /// list 命令专用：显式类别按前缀/URL 解析；纯数字依次尝试 歌单 → 专辑 → 歌手
-pub async fn resolve_list(ncm: &Ncm, target: &str) -> Result<(Vec<Value>, String)> {
+/// limit>0 时下沉到歌单拉取先截 id 再取详情（O(全量)→O(limit)，C P0）
+pub async fn resolve_list(ncm: &Ncm, target: &str, limit: usize) -> Result<(Vec<Value>, String)> {
     let (kind, id, explicit) = parse_target(target)?;
     if explicit {
-        return resolve_kind(ncm, kind, &id).await;
+        return resolve_kind(ncm, kind, &id, limit).await;
     }
     let mut last_err = anyhow::anyhow!("未找到内容");
     for kind in ["playlist", "album", "artist"] {
-        match resolve_kind(ncm, kind, &id).await {
+        match resolve_kind(ncm, kind, &id, limit).await {
             Ok((songs, desc)) if !songs.is_empty() => return Ok((songs, desc)),
             Ok(_) => {}
             Err(e) => last_err = e,
@@ -223,11 +225,17 @@ pub async fn resolve_list(ncm: &Ncm, target: &str) -> Result<(Vec<Value>, String
     Err(last_err)
 }
 
-async fn resolve_kind(ncm: &Ncm, kind: &str, id: &str) -> Result<(Vec<Value>, String)> {
+async fn resolve_kind(
+    ncm: &Ncm,
+    kind: &str,
+    id: &str,
+    limit: usize,
+) -> Result<(Vec<Value>, String)> {
     let id: u64 = id.parse()?;
     match kind {
+        // 仅歌单经 song_detail 全量拉取，limit 在此生效；专辑/歌手响应自带全量（截断省不了网络）
         "playlist" => {
-            let (songs, name) = ncm.playlist(id).await?;
+            let (songs, name) = ncm.playlist(id, limit).await?;
             Ok((songs, format!("歌单 {name}（{id}）")))
         }
         "album" => {

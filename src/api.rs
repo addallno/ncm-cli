@@ -311,15 +311,19 @@ impl Ncm {
     }
 
     /// 歌单：详情取 trackIds 后分批拉曲目
-    pub async fn playlist(&self, id: u64) -> Result<(Vec<Value>, String)> {
+    /// limit>0 时先截断 id 列表再拉详情（O(全量)→O(limit)，info/play -n 下沉，C P0）
+    pub async fn playlist(&self, id: u64, limit: usize) -> Result<(Vec<Value>, String)> {
         let data = self
             .get_json("/api/v6/playlist/detail", &[("id", id.to_string())])
             .await?;
         let name = data["playlist"]["name"].as_str().unwrap_or("").to_string();
-        let ids: Vec<u64> = data["playlist"]["trackIds"]
+        let mut ids: Vec<u64> = data["playlist"]["trackIds"]
             .as_array()
             .map(|arr| arr.iter().filter_map(|t| t["id"].as_u64()).collect())
             .unwrap_or_default();
+        if limit > 0 && ids.len() > limit {
+            ids.truncate(limit);
+        }
         Ok((self.song_detail(&ids).await?, name))
     }
 

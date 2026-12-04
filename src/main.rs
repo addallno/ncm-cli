@@ -1078,7 +1078,7 @@ async fn run_batch(
     let mut target_errs: Vec<String> = Vec::new();
     for target in &targets {
         let step: Result<()> = if is_target_like(target) {
-            let (found, desc) = resolve_target(ncm, target, opts.artist).await?;
+            let (found, desc) = resolve_target(ncm, target, opts.artist, 0).await?;
             scope.push(format!("{desc}({})", found.len()));
             songs.extend(found);
             Ok(())
@@ -2138,7 +2138,7 @@ async fn run(cli: Cli) -> Result<i32> {
             ui::set_json(opts.json);
             ui::set_quiet(opts.quiet);
             let ncm = Ncm::with_cookie(auth.as_deref())?;
-            let (mut songs, desc) = resolve_list(&ncm, &target).await?;
+            let (mut songs, desc) = resolve_list(&ncm, &target, limit as usize).await?;
             if limit > 0 {
                 songs.truncate(limit as usize);
             }
@@ -2233,7 +2233,7 @@ async fn run(cli: Cli) -> Result<i32> {
                                 .and_then(|p| p["id"].as_u64())
                         });
                         match found {
-                            Some(id) => match resolve_list(&ncm, &id.to_string()).await {
+                            Some(id) => match resolve_list(&ncm, &id.to_string(), cap).await {
                                 Ok((mut songs, desc)) => {
                                     if songs.len() > cap {
                                         songs.truncate(cap);
@@ -2383,7 +2383,7 @@ async fn run(cli: Cli) -> Result<i32> {
             }
             for t in &targets {
                 let batch: Vec<Value> = if is_target_like(t) {
-                    let (found, d) = resolve_target(&ncm, t, false).await?;
+                    let (found, d) = resolve_target(&ncm, t, false, limit as usize).await?;
                     if found.is_empty() {
                         bail!("“{d}” 没有可播放的曲目");
                     }
@@ -3212,7 +3212,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 id
             } else {
                 let found = if is_target_like(&target) {
-                    resolve_target(&ncm, &target, false).await?.0
+                    resolve_target(&ncm, &target, false, 0).await?.0
                 } else {
                     ncm.search(&target, 1).await?
                 };
@@ -3287,7 +3287,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 id
             } else {
                 let found = if is_target_like(&target) {
-                    resolve_target(&ncm, &target, false).await?.0
+                    resolve_target(&ncm, &target, false, 0).await?.0
                 } else {
                     ncm.search(&target, 1).await?
                 };
@@ -3704,7 +3704,7 @@ async fn run(cli: Cli) -> Result<i32> {
             let (pid, _) = resolve_playlist(&lists, None)
                 .context("账号下未找到「我喜欢的音乐」歌单（红心歌单），请先在网页端创建")?;
             if !names.is_empty() {
-                let (tracks, _) = ncm.playlist(pid).await?;
+                let (tracks, _) = ncm.playlist(pid, 0).await?; // 按名删需全量匹配，不下沉
                 drop(_sp); // 匹配完成先停，进入交互/删除前不再转
                 for name in &names {
                     let q = name.to_lowercase();
