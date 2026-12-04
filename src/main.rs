@@ -1077,11 +1077,17 @@ async fn run_batch(
     // 多目标逐个解析：单个失败记录并继续（全部失败才整体报错），不再一错全盘放弃
     let mut target_errs: Vec<String> = Vec::new();
     for target in &targets {
+        // 显式 match 而非 `?`：单目标失败记录后继续（`?` 会从本函数整体返回，
+        // 使下方「单个失败记录并继续」的收集逻辑永远不可达）
         let step: Result<()> = if is_target_like(target) {
-            let (found, desc) = resolve_target(ncm, target, opts.artist, 0).await?;
-            scope.push(format!("{desc}({})", found.len()));
-            songs.extend(found);
-            Ok(())
+            match resolve_target(ncm, target, opts.artist, 0).await {
+                Ok((found, desc)) => {
+                    scope.push(format!("{desc}({})", found.len()));
+                    songs.extend(found);
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            }
         } else {
             // 关键词：交互或显式 -d 时保留全部候选，否则只取最相关 1 首
             let n = if interactive || opts.download.is_some() {
@@ -1092,13 +1098,15 @@ async fn run_batch(
             if !opts.json {
                 ui::step(&format!("搜索 “{target}”"));
             }
-            let found = ncm.search(target, n).await?;
-            if found.is_empty() {
-                bail!("未搜索到结果: {target}");
+            match ncm.search(target, n).await {
+                Ok(found) if !found.is_empty() => {
+                    scope.push(format!("搜索 “{target}”({})", found.len()));
+                    songs.extend(found);
+                    Ok(())
+                }
+                Ok(_) => Err(anyhow::anyhow!("未搜索到结果: {target}")),
+                Err(e) => Err(e),
             }
-            scope.push(format!("搜索 “{target}”({})", found.len()));
-            songs.extend(found);
-            Ok(())
         };
         if let Err(e) = step {
             target_errs.push(format!("{target}: {e:#}"));
@@ -1107,6 +1115,10 @@ async fn run_batch(
     for e in &target_errs {
         ui::fail(&format!("目标解析失败 · {e}"));
     }
+
+    // 按曲 id 保序去重：同一首出现在多个目标（歌单交叠/重复输入）时只下一份
+    let mut seen_ids = std::collections::HashSet::new();
+    songs.retain(|s| s["id"].as_u64().is_none_or(|id| seen_ids.insert(id)));
 
     if songs.is_empty() {
         if scope.is_empty() && !target_errs.is_empty() {
