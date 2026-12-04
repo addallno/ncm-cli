@@ -900,49 +900,58 @@ async fn download_one(
         result.source = source.clone();
     }
 
-    let mut embed_lyrics: Option<String> = None;
-    let mut embed_cover: Option<Vec<u8>> = None;
-
-    // 歌词
-    if !lrc_kinds.is_empty() {
-        let spin = ui::Spinner::start(format!("歌词 · {} 类型", lrc_kinds.len()));
-        let got = match lrc::fetch_lrcs(ncm, track.id, lrc_kinds).await {
-            Ok(g) => {
-                spin.stop();
-                g
+    // 歌词与封面互不依赖：并发取（原先串行各 1-2 RTT）；先快照 result 只读字段，
+    // 两任务各自返回，join 后统一写回（避免同时 &mut result 的借用冲突）
+    let audio_path = result.audio.clone();
+    let err_was_none = result.error.is_none();
+    let source_dash = result.source == "—";
+    let lyric_fut = async {
+        let mut embed: Option<String> = None;
+        let mut lrc_count = 0usize;
+        let mut lrc_err: Option<String> = None;
+        let mut empty_err = false;
+        let mut source_fix = false;
+        if !lrc_kinds.is_empty() {
+            let spin = ui::Spinner::start(format!("歌词 · {} 类型", lrc_kinds.len()));
+            let got = match lrc::fetch_lrcs(ncm, track.id, lrc_kinds).await {
+                Ok(g) => {
+                    spin.stop();
+                    g
+                }
+                Err(e) => {
+                    spin.stop();
+                    ui::info(&format!("歌词获取失败（不影响音频）: {e:#}"));
+                    lrc_err = Some(format!("{e:#}"));
+                    std::collections::HashMap::new()
+                }
+            };
+            let base = match &audio_path {
+                Some(p) => PathBuf::from(p).with_file_name(sanitize(&name)),
+                None => output.join(sanitize(&name)),
+            };
+            let dirs: Vec<PathBuf> = if lrc_dirs.is_empty() {
+                vec![base
+                    .parent()
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(|| output.to_path_buf())]
+            } else {
+                lrc_dirs.to_vec()
+            };
+            let written = lrc::write_lrcs(&got, &base, &dirs);
+            lrc_count = written.len();
+            embed = lrc::pick_embed(&got);
+            if got.is_empty() && audio_path.is_none() && err_was_none {
+                empty_err = true;
             }
-            Err(e) => {
-                spin.stop();
-                ui::info(&format!("歌词获取失败（不影响音频）: {e:#}"));
-                result.lrc_err = Some(format!("{e:#}"));
-                std::collections::HashMap::new()
+            if source_dash {
+                source_fix = true;
             }
-        };
-        let base = match &result.audio {
-            Some(p) => PathBuf::from(p).with_file_name(sanitize(&name)),
-            None => output.join(sanitize(&name)),
-        };
-        let dirs: Vec<PathBuf> = if lrc_dirs.is_empty() {
-            vec![base
-                .parent()
-                .map(|p| p.to_path_buf())
-                .unwrap_or_else(|| output.to_path_buf())]
-        } else {
-            lrc_dirs.to_vec()
-        };
-        let written = lrc::write_lrcs(&got, &base, &dirs);
-        result.lrc = written.len();
-        embed_lyrics = lrc::pick_embed(&got);
-        if got.is_empty() && result.audio.is_none() && result.error.is_none() {
-            result.error = Some("无可用歌词".into());
         }
-        if result.source == "—" {
-            result.source = source;
-        }
-    }
-
+        (embed, lrc_count, lrc_err, empty_err, source_fix)
+    };
     // 封面（仅音频存在时；下载失败不阻塞）
-    if result.audio.is_some() {
+    let cover_fut = async {
+        audio_path.as_ref()?;
         // 搜索接口返回的 json 不带 picUrl，先取本地三处，缺失则二跳 song/detail 补全
         let mut pic = pick_pic_url(song).map(str::to_owned);
         if pic.is_none() {
@@ -955,11 +964,29 @@ async fn download_one(
         }
         match pic {
             Some(url) => match ncm.fetch_bytes(&url, 8 * 1024 * 1024).await {
-                Ok(bytes) => embed_cover = Some(bytes),
-                Err(e) => ui::info(&format!("封面下载失败（不影响文件）: {e}")),
+                Ok(bytes) => Some(bytes),
+                Err(e) => {
+                    ui::info(&format!("封面下载失败（不影响文件）: {e}"));
+                    None
+                }
             },
-            None => ui::info("该曲无封面信息，跳过嵌入"),
+            None => {
+                ui::info("该曲无封面信息，跳过嵌入");
+                None
+            }
         }
+    };
+    let ((embed_lyrics, lrc_count, lrc_err, empty_err, source_fix), embed_cover) =
+        tokio::join!(lyric_fut, cover_fut);
+    result.lrc = lrc_count;
+    if let Some(e) = lrc_err {
+        result.lrc_err = Some(e);
+    }
+    if empty_err {
+        result.error = Some("无可用歌词".into());
+    }
+    if source_fix {
+        result.source = source;
     }
 
     // 标签统一在歌词/封面就绪后写入
