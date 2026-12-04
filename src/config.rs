@@ -197,7 +197,7 @@ pub fn all_keys() -> &'static [(&'static str, &'static str, &'static str)] {
         (
             "quality",
             "lossless",
-            "默认音质 lossless|high|standard|hires",
+            "默认音质 lossless|exhigh|standard|hires",
         ),
         (
             "download.confirm",
@@ -236,10 +236,20 @@ pub fn all_keys() -> &'static [(&'static str, &'static str, &'static str)] {
 
 /// 默认音质（`quality` 键；未配置回退 lossless）
 pub fn default_quality() -> String {
-    get("quality")
+    let q = get("quality")
         .ok()
         .flatten()
-        .unwrap_or_else(|| "lossless".to_string())
+        .unwrap_or_else(|| "lossless".to_string());
+    // 手改 config.json 可绕过 set 的白名单校验：非法值告警后回退，
+    // 否则 quality_br 会 bail 让 download/play 全挂且报错不指向配置文件
+    if matches!(q.as_str(), "standard" | "exhigh" | "lossless" | "hires") {
+        q
+    } else {
+        crate::ui::warn(&format!(
+            "config quality 非法值「{q}」（只能 standard/exhigh/lossless/hires），已回退 lossless"
+        ));
+        "lossless".to_string()
+    }
 }
 
 /// 多条目下载是否需要 y/N 确认（`download.confirm`，默认 true）

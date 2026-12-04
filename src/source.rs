@@ -13,7 +13,7 @@ fn mark_down(name: &'static str, err: &str) {
         .iter()
         .any(|code| err.contains(code))
     {
-        let mut guard = SOURCE_DOWN.lock().unwrap();
+        let mut guard = SOURCE_DOWN.lock().unwrap_or_else(|e| e.into_inner());
         guard.get_or_insert_with(HashSet::new).insert(name);
     }
 }
@@ -21,7 +21,7 @@ fn mark_down(name: &'static str, err: &str) {
 fn is_down(name: &str) -> bool {
     SOURCE_DOWN
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .map(|s| s.contains(name))
         .unwrap_or(false)

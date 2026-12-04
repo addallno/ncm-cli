@@ -4740,7 +4740,8 @@ async fn guard_loop(
             }
         }
         // 暂停中：周期性（≥60s）重取已入队 URL 并经 IPC 替换——网易直链
-        // ~10min 过期，暂停超时恢复播放会 403；含当前曲前 3 首（回退预热），本地文件跳过
+        // ~10min 过期，暂停超时恢复播放会 403；窗口 [pos-3, pos+2]（回退预热+恢复即播），
+        // 跳过当前曲（暂停换链有风险）——原实现无上界刷到队尾，长队列会把 guard 卡死数分钟
         if paused
             && refresh_supported
             && !desynced
@@ -4750,10 +4751,14 @@ async fn guard_loop(
             let snapshot: Vec<(u64, usize, PlaySrc)> = {
                 let q = queue.read().unwrap_or_else(|e| e.into_inner());
                 let s = srcs.read().unwrap_or_else(|e| e.into_inner());
+                let lo = pos.saturating_sub(3) as usize;
+                let hi = ((pos as usize) + 3).min(count as usize);
                 q.iter()
                     .zip(s.iter())
                     .enumerate()
-                    .skip(pos.saturating_sub(3) as usize)
+                    .skip(lo)
+                    .take(hi.saturating_sub(lo))
+                    .filter(|(i, _)| *i != pos as usize)
                     .map(|(i, ((id, _, _), sc))| (*id, i, sc.clone()))
                     .collect()
             };
@@ -4896,7 +4901,13 @@ async fn guard_loop(
             // 先 append 到 mpv，确认命令送达再写 tracks，保持索引对齐
             let cmd = serde_json::json!({"command": ["loadfile", loc, "append"]}).to_string();
             if player::ipc_send(&sock, &cmd).await.is_err() {
-                return;
+                // 瞬时写失败不丢曲也不退出 guard（对账/续喂/快捷键全依赖本循环存活）：
+                // item 回插队首下轮重试；mpv 真死由外层 pos/count 连续 3 次失败判定退出
+                pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_front(item);
+                continue;
             }
             if let Some(ts) = &tracks {
                 ts.write()

@@ -125,7 +125,19 @@ impl Ncm {
         let resp = crate::retry::retry_reqwest(|| self.client.get(&url).query(query).send())
             .await?
             .error_for_status()?;
-        Ok(resp.json::<Value>().await.unwrap_or(Value::Null))
+        // 解析失败必须报错而非静默 Null：网关 200 返回 HTML/空体/截断 JSON 时，
+        // Null 会把真实根因掩盖成「搜索无结果」类误导性空数据
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| anyhow::anyhow!("读取响应体失败（{status}）：{e}"))?;
+        serde_json::from_str::<Value>(&text).map_err(|e| {
+            anyhow::anyhow!(
+                "响应非 JSON（{status}）：{}…（{e}）",
+                text.chars().take(120).collect::<String>()
+            )
+        })
     }
 
     /// weapi 写操作：payload 为业务参数（自动附 csrf_token），POST /weapi/<path>

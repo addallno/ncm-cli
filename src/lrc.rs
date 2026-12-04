@@ -127,8 +127,9 @@ pub fn write_lrcs(
                 }
             }
             let path = dir.join(format!("{base_name}.{}", suffix_of(kind)));
-            if std::fs::write(&path, format!("{}\n", content.trim_end())).is_ok() {
-                written.push(path);
+            match std::fs::write(&path, format!("{}\n", content.trim_end())) {
+                Ok(()) => written.push(path),
+                Err(e) => crate::ui::fail(&format!("写入歌词失败 {}: {e}", path.display())),
             }
         }
     }
@@ -297,6 +298,9 @@ fn strip_paren_tags(text: &str) -> String {
 }
 
 fn ass_time(seconds: f64) -> String {
+    // 负时间戳（大 [offset:] / yrc 起始为负）截到 0：否则 % 60 出负数、
+    // as u32 饱和成 0:00:-12.34 非法 ASS 时间码，该条 Dialogue 会被字幕端丢弃
+    let seconds = seconds.max(0.0);
     let hours = (seconds / 3600.0).floor() as u32;
     let minutes = ((seconds % 3600.0) / 60.0).floor() as u32;
     let secs = seconds % 60.0;

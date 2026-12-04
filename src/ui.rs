@@ -406,7 +406,8 @@ pub fn table(headers: &[&str], rows: &[Vec<String>]) {
     }
     let mut widths: Vec<usize> = headers.iter().map(|h| display_width(h)).collect();
     for row in rows {
-        for (i, cell) in row.iter().enumerate() {
+        // take(widths.len())：行比表头多列时忽略而非 index out of bounds panic
+        for (i, cell) in row.iter().enumerate().take(widths.len()) {
             widths[i] = widths[i].max(display_width(cell));
         }
     }
@@ -426,6 +427,7 @@ pub fn table(headers: &[&str], rows: &[Vec<String>]) {
         let line: String = row
             .iter()
             .enumerate()
+            .take(widths.len())
             .map(|(i, cell)| format!("  {}", pad(&truncate_width(cell, widths[i]), widths[i])))
             .collect();
         println!("{line}");
