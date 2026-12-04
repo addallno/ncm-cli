@@ -502,6 +502,54 @@ pub async fn ipc_get(sock: &Path, prop: &str, req_id: u64) -> Option<Value> {
         .flatten()
 }
 
+/// 同连接批量查询多个属性（每命令带独立 request_id，按 id 匹配回应）：
+/// guard 每轮 pos/count/pause 原 3 条独立连接→1 条（mpv 连接建立有开销，
+/// 2s 轮询常态下省 2/3 连接往返）；连接失败返回全 None，单属性失败该位 None
+#[cfg(unix)]
+pub async fn ipc_get_many(sock: &Path, props: &[&str], req_id: u64) -> Vec<Option<Value>> {
+    let fut = async move {
+        let mut out: Vec<Option<Value>> = vec![None; props.len()];
+        let mut s = match UnixStream::connect(sock).await {
+            Ok(s) => s,
+            Err(_) => return out,
+        };
+        for (i, p) in props.iter().enumerate() {
+            let cmd = format!(
+                "{{\"command\":[\"get_property\",\"{p}\"],\"request_id\":{}}}\n",
+                req_id + i as u64
+            );
+            if s.write_all(cmd.as_bytes()).await.is_err() || s.flush().await.is_err() {
+                return out; // 半途断连：已写出的命令回包随连接作废，按全失败计
+            }
+        }
+        let mut lines = TokioBufReader::new(s).lines();
+        // 最多读 props.len()+8 行找齐全部 request_id（mpv 可能先回无关行）
+        for _ in 0..(props.len() + 8) {
+            let raw = match lines.next_line().await {
+                Ok(Some(raw)) => raw,
+                _ => break,
+            };
+            let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            let Some(rid) = v["request_id"].as_u64() else {
+                continue;
+            };
+            let idx = rid.wrapping_sub(req_id) as usize;
+            if idx < props.len() {
+                out[idx] = (v["error"].as_str() == Some("success")).then(|| v["data"].clone());
+                if out.iter().all(|o| o.is_some()) {
+                    break;
+                }
+            }
+        }
+        out
+    };
+    tokio::time::timeout(Duration::from_secs(2), fut)
+        .await
+        .unwrap_or_else(|_| vec![None; props.len()])
+}
+
 /// 同连接顺序 add volume 后读回显值：防两条独立连接交错时 get 读到加前的旧音量
 #[cfg(unix)]
 async fn ipc_add_volume(sock: &Path, step: i64) -> Option<f64> {

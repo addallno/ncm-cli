@@ -4389,6 +4389,8 @@ async fn guard_loop(
         std::collections::HashMap::new();
     let mut desynced = false; // 队列漂移（count 不等/修复失败）：短路换链与保鲜，对齐即清
     let mut repair_fails: u32 = 0; // 连续修复失败计数：>5 转静默（保自愈重试不刷屏）
+    let mut last_repair_at = tokio::time::Instant::now() - std::time::Duration::from_secs(60); // 上次修复尝试时刻：失败态指数退避基准
+    let mut last_detail: (usize, usize) = (usize::MAX, usize::MAX); // 上次详情日志的 (n_del,n_add)：形状不变不重打（A P1-4）
     let mut was_aligned = true; // 上轮对齐态：漂移提示只在状态迁移时报一次
     let mut last_logged_pos: i64 = -2; // 上次入日志的 pos（-2=哨兵）：pos 变化=切曲事件
                                        // insert-at 能力判定：发送成功但复读长度零变化连续 3 次 = mpv 无此子命令
@@ -4407,11 +4409,16 @@ async fn guard_loop(
         dispatch_quick_reqs(&dl_ncm, &dl_dir, &quality, &quick, &liked);
         // 查询失败 = mpv 未就绪或已退出（连续 3 次才认定退出）
         // 注意：仅 ipc 调用 Err 计失败；pos=-1 是 mpv 空闲/空队列的合法值，不当断连
-        req_id += 1;
-        let pos_v = player::ipc_get(&sock, "playlist-pos", req_id).await;
-        req_id += 1;
-        let count_v = player::ipc_get(&sock, "playlist-count", req_id).await;
-        let (Some(pos_v), Some(count_v)) = (pos_v, count_v) else {
+        // pos/count/pause 同连接批量查询：原每轮 3 条独立连接 → 1 条（省 2/3 连接往返，A P1-3）
+        let batch_id = req_id;
+        req_id += 3;
+        let mut q = player::ipc_get_many(
+            &sock,
+            &["playlist-pos", "playlist-count", "pause"],
+            batch_id,
+        )
+        .await;
+        let (Some(pos_v), Some(count_v)) = (q[0].take(), q[1].take()) else {
             fails += 1;
             if fails >= 3 {
                 // mpv 已退出：补消费退出窗口内的按键（任务不依赖 mpv，join 收尾等到）
@@ -4425,6 +4432,8 @@ async fn guard_loop(
             continue;
         };
         fails = 0;
+        // pause 并入顶部批量查询（原 4636 处独立连接已删）：语义不变——失败按未暂停
+        let paused = q[2].as_ref().and_then(|v| v.as_bool()).unwrap_or(false);
         let Some(pos) = pos_v.as_i64().filter(|&p| p >= 0).map(|p| p as u64) else {
             continue; // 队列空/空闲：mpv 还活着，等下轮
         };
@@ -4459,7 +4468,11 @@ async fn guard_loop(
                         &format!("halted：mpv {count} vs 内部 {srcs_len}，缺项待补但无 insert-at"),
                     );
                 }
-            } else {
+            } else if last_repair_at.elapsed()
+                >= std::time::Duration::from_secs((2u64 << repair_fails.min(4)).min(30))
+            {
+                // 指数退避：失败态重试 2s→4s→8s→16s→封顶30s（原每 2s 双全量拉取打满 IPC，A P1-4）
+                last_repair_at = tokio::time::Instant::now();
                 req_id += 1;
                 let mut repaired = false;
                 if let Some(pl) = player::ipc_get(&sock, "playlist", req_id).await {
@@ -4480,22 +4493,26 @@ async fn guard_loop(
                     let len_before = files.len(); // insert 前长度：verify 后零变化 = insert 毫无效果
                     let (phantoms, missing) = playlist_set_diff(&files, &expect);
                     let (n_del, n_add) = (phantoms.len(), missing.len());
-                    // 对账详情进日志（大规模测试定位用）：残影/缺项位置截断前 30 项防爆行
-                    log::info(
-                        "reconcile",
-                        &format!(
-                            "repair files={} expect={} del={:?} add={:?}{}",
-                            files.len(),
-                            expect.len(),
-                            &phantoms[..n_del.min(30)],
-                            &missing[..n_add.min(30)],
-                            if n_del > 30 || n_add > 30 {
-                                " …(截断)"
-                            } else {
-                                ""
-                            }
-                        ),
-                    );
+                    // 对账详情进日志（大规模测试定位用）：残影/缺项位置截断前 30 项防爆行；
+                    // 仅 (n_del,n_add) 形状与上次不同才打——失败态退避重试不重复刷同形状
+                    if (n_del, n_add) != last_detail {
+                        last_detail = (n_del, n_add);
+                        log::info(
+                            "reconcile",
+                            &format!(
+                                "repair files={} expect={} del={:?} add={:?}{}",
+                                files.len(),
+                                expect.len(),
+                                &phantoms[..n_del.min(30)],
+                                &missing[..n_add.min(30)],
+                                if n_del > 30 || n_add > 30 {
+                                    " …(截断)"
+                                } else {
+                                    ""
+                                }
+                            ),
+                        );
+                    }
                     // 先降序删残影（原 mpv 坐标），再按目标位升序补缺项；
                     // 列表操作会平移当前曲的 mpv 坐标（音频不换）：同步校正
                     // last_played，防重试 drain 截错位（usize::MAX=未知不校正）
@@ -4633,11 +4650,6 @@ async fn guard_loop(
         }
         // 暂停中：周期性（≥60s）重取已入队的在线 URL 并经 IPC 替换——网易直链
         // ~10min 过期，暂停超时恢复播放会 403；本地文件与当前曲（已在解码器）不动
-        req_id += 1;
-        let paused = player::ipc_get(&sock, "pause", req_id)
-            .await
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
         // 键盘 < / > 的跳转请求：目标在双向保鲜窗口（前后各 5 首）内时链接
         // 必新鲜（60s 内刷过、10min 才过期）直接定位免等刷新；窗口外仍先
         // refresh 再跳，防旧直链过期时 mpv 沿失效项一路跳到队首回卷
@@ -4819,10 +4831,14 @@ async fn guard_loop(
             if !roam {
                 continue;
             }
-            let fm = ncm
-                .radio_songs(&config::fm_mode(), &config::fm_scene(), config::fm_limit())
-                .await
-                .unwrap_or_default();
+            let fm = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                ncm.radio_songs(&config::fm_mode(), &config::fm_scene(), config::fm_limit()),
+            )
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or_default(); // 超时/错误按空批处理（下轮重试，防 guard 冻结）
             if fm.is_empty() {
                 tokio::time::sleep(std::time::Duration::from_secs(10)).await;
                 continue;
@@ -4876,21 +4892,33 @@ async fn guard_loop(
                 break;
             };
             let t = &item.track;
-            // 在线地址现取（预取链接会过期，防 403），本地文件直接用；
-            // VIP 备用号参与续取（后半队列的 VIP 歌同样换号）
-            let (loc, out_src) = match &item.src {
-                PlaySrc::File(_) => (item.src.loc(), item.src.clone()),
+            // 歌词与取址并发（join!）：原先串行=每首多等一次完整网络往返；
+            // 各自超时兜底——取址 6s、歌词 4s（防服务端挂起把 guard 无限冻住，A P2-5）
+            let lyric_fut = ncm.lyric(t.id);
+            let (loc, out_src, lyric_res) = match &item.src {
+                PlaySrc::File(_) => (
+                    item.src.loc(),
+                    item.src.clone(),
+                    tokio::time::timeout(std::time::Duration::from_secs(4), lyric_fut).await,
+                ),
                 PlaySrc::Url(_) => {
-                    let (row, _source, _reason, _kind) = fetch_row(
-                        &ncm,
-                        vip_ncm.as_ref(),
-                        t.id,
-                        &quality,
-                        true,
-                        wanted_flac,
-                        true,
-                    )
-                    .await;
+                    let (fetched, lyric) = tokio::join!(
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(6),
+                            fetch_row(
+                                &ncm,
+                                vip_ncm.as_ref(),
+                                t.id,
+                                &quality,
+                                true,
+                                wanted_flac,
+                                true,
+                            ),
+                        ),
+                        tokio::time::timeout(std::time::Duration::from_secs(4), lyric_fut),
+                    );
+                    let (row, _source, _reason, _kind) =
+                        fetched.unwrap_or((None, String::new(), String::new(), "取址超时"));
                     let url = row
                         .as_ref()
                         .and_then(|r| r["url"].as_str())
@@ -4904,14 +4932,13 @@ async fn guard_loop(
                         ui::skip(&format!("{} · 续取失败", item.label));
                         continue;
                     };
-                    (url.clone(), PlaySrc::Url(url))
+                    (url.clone(), PlaySrc::Url(url), lyric)
                 }
             };
-            // 歌词（失败留空，底行 label 占位照常）
-            let lines = ncm
-                .lyric(t.id)
-                .await
+            // 歌词（超时/失败留空，底行 label 占位照常）
+            let lines = lyric_res
                 .ok()
+                .and_then(|r| r.ok())
                 .map(|v| lrc::timeline_from_lyric(&v))
                 .unwrap_or_default();
             // 先 append 到 mpv，确认命令送达再写 tracks，保持索引对齐
