@@ -4052,14 +4052,16 @@ fn dispatch_quick_reqs(
             }
             player::Quick::Trash => {
                 // 踩/减少推荐：调私人FM反馈接口，成功后 toast（异步，不阻塞键读）
+                // 入 quick 集合：退出时与下载/收藏一同限时 join，防进程退出掐断 API 调用
                 let ncm = dl_ncm.clone();
                 let msg = format!("▼ 「{label}」已踩 · 少推同类");
-                tokio::spawn(async move {
+                let h = tokio::spawn(async move {
                     match ncm.fm_trash(id).await {
                         Ok(()) => crate::player::toast(&msg),
                         Err(e) => crate::player::toast(&format!("× 踩失败: {e:#}")),
                     }
                 });
+                quick.lock().unwrap_or_else(|e| e.into_inner()).push(h);
             }
         }
     }

@@ -35,11 +35,29 @@ pub fn config_path() -> std::path::PathBuf {
 
 /// 读全部配置（不存在或损坏按空配置处理）
 pub fn load_all() -> Map<String, Value> {
-    std::fs::read_to_string(config_path())
+    let path = config_path();
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Map::new(); // 首次无配置文件 = 正常默认
+    };
+    match serde_json::from_str::<Value>(&text)
         .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default()
+    {
+        Some(m) => m,
+        None => {
+            // 损坏时原先静默回默认（用户改坏配置无从察觉）：警告一次即止
+            //（load_all 被 get/list 高频调用，AtomicBool 防刷屏），仍回默认保持可用
+            static WARNED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                crate::log::warn(
+                    "config",
+                    &format!("配置文件损坏，按默认运行: {}", path.display()),
+                );
+            }
+            Map::new()
+        }
+    }
 }
 
 /// 落盘（目录 0700、文件 0600，同凭据文件）
