@@ -33,31 +33,52 @@ pub fn config_path() -> std::path::PathBuf {
     crate::session::config_dir().join("config.json")
 }
 
+/// (mtime, 配置副本)：mtime 相等即缓存命中
+type ConfigCache = (Option<std::time::SystemTime>, Map<String, Value>);
+
 /// 读全部配置（不存在或损坏按空配置处理）
+/// mtime 缓存：文件未变直接返回内存副本（get/set 高频路径免重复读盘+解析）；
+/// stat 每次仍执行——外部手改或 set/unset 写盘都会改变 mtime 自动重载
 pub fn load_all() -> Map<String, Value> {
     let path = config_path();
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return Map::new(); // 首次无配置文件 = 正常默认
-    };
-    match serde_json::from_str::<Value>(&text)
-        .ok()
-        .and_then(|v| v.as_object().cloned())
+    let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+    static CACHE: std::sync::LazyLock<std::sync::Mutex<ConfigCache>> =
+        std::sync::LazyLock::new(|| std::sync::Mutex::new((None, Map::new())));
     {
-        Some(m) => m,
-        None => {
-            // 损坏时原先静默回默认（用户改坏配置无从察觉）：警告一次即止
-            //（load_all 被 get/list 高频调用，AtomicBool 防刷屏），仍回默认保持可用
-            static WARNED: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(false);
-            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                crate::log::warn(
-                    "config",
-                    &format!("配置文件损坏，按默认运行: {}", path.display()),
-                );
-            }
-            Map::new()
+        let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.0 == mtime {
+            return cache.1.clone();
         }
     }
+    // 未命中：重载（含损坏处理）并写回缓存
+    let loaded = match std::fs::read_to_string(&path) {
+        Err(_) => Map::new(), // 首次无配置文件 = 正常默认
+        Ok(text) => {
+            match serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| v.as_object().cloned())
+            {
+                Some(m) => m,
+                None => {
+                    // 损坏时原先静默回默认（用户改坏配置无从察觉）：警告一次即止
+                    //（load_all 被 get/list 高频调用，AtomicBool 防刷屏），仍回默认保持可用
+                    static WARNED: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        crate::log::warn(
+                            "config",
+                            &format!("配置文件损坏，按默认运行: {}", path.display()),
+                        );
+                    }
+                    Map::new()
+                }
+            }
+        }
+    };
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.0 = mtime;
+    cache.1 = loaded.clone();
+    loaded
 }
 
 /// 落盘（目录 0700、文件 0600，同凭据文件）

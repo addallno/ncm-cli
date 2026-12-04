@@ -1504,6 +1504,8 @@ fn pick_items(items: &[Value], selector: &str) -> Result<Vec<Value>> {
     }
     let n = items.len();
     let mut picked = Vec::new();
+    // 已选曲 id 集合：重复编号/范围重叠去重 O(1)（原先每次线性扫 picked = O(k²)）
+    let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
     for token in selector.split([',', ' ']) {
         let t = token.trim();
         if t.is_empty() {
@@ -1538,7 +1540,8 @@ fn pick_items(items: &[Value], selector: &str) -> Result<Vec<Value>> {
         }
         for idx in lo..=hi {
             let item = &items[idx - 1];
-            if !picked.iter().any(|x: &Value| x["id"] == item["id"]) {
+            // 无 id 的项无法进集合：保守每次都收（不误删）
+            if item["id"].as_u64().is_none_or(|id| seen.insert(id)) {
                 picked.push(item.clone());
             }
         }
