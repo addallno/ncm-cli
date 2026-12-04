@@ -5,82 +5,6 @@ use std::time::Duration;
 
 use crate::api::{Ncm, BASE, UA};
 
-/// Range 探测：状态码 / Content-Type / 总长（等价 musicdl 的 AudioLinkTester）
-///（失败重试 1 次：网络瞬断常见，单发失败容易误杀整曲）
-pub async fn probe_link(ncm: &Ncm, url: &str) -> Result<(u64, String), String> {
-    let mut last = String::new();
-    for _ in 0..2 {
-        match probe_once(ncm, url).await {
-            Ok(v) => return Ok(v),
-            Err(e) => last = e,
-        }
-    }
-    Err(last)
-}
-
-async fn probe_once(ncm: &Ncm, url: &str) -> Result<(u64, String), String> {
-    let mut headers = reqwest::header::HeaderMap::new();
-    headers.insert(reqwest::header::RANGE, "bytes=0-1".parse().unwrap());
-    let resp = match crate::retry::retry_reqwest(|| {
-        ncm.insecure
-            .get(url)
-            .headers(headers.clone())
-            .timeout(Duration::from_secs(15))
-            .send()
-    })
-    .await
-    {
-        Ok(r) => r,
-        // Debug 含 source 链（dns/timeout/connect 根因），不然只有 "error sending request"
-        Err(e) => return Err(format!("探测失败: {e:?}")),
-    };
-    let status = resp.status().as_u16();
-    if status != 200 && status != 206 {
-        return Err(format!("HTTP {status}"));
-    }
-    let ctype = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    if ctype.starts_with("text/") || ctype == "application/json" || ctype == "application/xhtml+xml"
-    {
-        return Err(format!("非音频类型 {ctype}"));
-    }
-    let mut total = resp
-        .headers()
-        .get(reqwest::header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(0);
-    if let Some(cr) = resp
-        .headers()
-        .get("content-range")
-        .and_then(|v| v.to_str().ok())
-    {
-        if let Some((_, tail)) = cr.rsplit_once('/') {
-            if let Ok(n) = tail.parse::<u64>() {
-                total = n;
-            }
-        }
-    }
-    // 读 1 字节确认真的有数据
-    let mut stream = resp.bytes_stream();
-    match futures_util::StreamExt::next(&mut stream).await {
-        Some(Ok(chunk)) if !chunk.is_empty() => {}
-        _ => return Err("无法读取内容".into()),
-    }
-    if total == 0 {
-        return Err("无法获取文件长度".into());
-    }
-    Ok((total, ctype))
-}
-
 /// 文件头嗅探
 pub fn sniff_head(path: &Path) -> Vec<u8> {
     let mut buf = vec![0u8; 16];
@@ -124,9 +48,13 @@ pub fn sniff_ext(path: &Path) -> Option<&'static str> {
 }
 
 /// 解析 fLaC STREAMINFO：返回 (总采样数, 声道数, 位深, 采样率)
+/// 只读前 42 字节（原整文件读 30-60MB 全进内存，300 首白读 ~12GB，C P0）
 pub fn flac_stream_info(path: &Path) -> Option<(u64, u32, u32, u32)> {
-    let data = std::fs::read(path).ok()?;
-    if data.len() < 42 || &data[0..4] != b"fLaC" {
+    use std::io::Read as _;
+    let mut data = [0u8; 42];
+    let mut f = std::fs::File::open(path).ok()?;
+    f.read_exact(&mut data).ok()?;
+    if &data[0..4] != b"fLaC" {
         return None;
     }
     // 块头 4 字节（最后一块 + 类型 + 长度），STREAMINFO 类型必须为 0、长度 34
@@ -225,8 +153,8 @@ pub async fn download_audio(
     // impl + Send：调用方闭包需 Send，整个 future 才能被 tokio::spawn（快捷下载）
     on_progress: &mut (impl FnMut(u64, u64) + Send),
 ) -> Result<(PathBuf, u64), String> {
-    let (total, _) = probe_link(ncm, url).await?;
-
+    // 单次 Range:0- 请求合并原「探测+完整下载」两连：206 从 content-range 取总长、
+    // 200 用 content-length（省 1 次 RTT/首，C P0）；重试仍走 retry_reqwest
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(
         reqwest::header::REFERER,
@@ -236,6 +164,7 @@ pub async fn download_audio(
         reqwest::header::USER_AGENT,
         reqwest::header::HeaderValue::from_static(UA),
     );
+    headers.insert(reqwest::header::RANGE, "bytes=0-".parse().unwrap());
 
     let resp = crate::retry::retry_reqwest(|| {
         ncm.insecure
@@ -247,17 +176,47 @@ pub async fn download_audio(
             .send()
     })
     .await
-    .map_err(|e| format!("下载异常: {e}"))?
+    .map_err(|e| format!("下载异常: {e:?}"))?
     .error_for_status()
     .map_err(|e| format!("下载异常: {e}"))?;
 
-    let declared = resp
+    // 内容类型防线（原 probe_once 的检查，合并后移到这里）
+    let ctype = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if ctype.starts_with("text/") || ctype == "application/json" || ctype == "application/xhtml+xml"
+    {
+        return Err(format!("非音频类型 {ctype}"));
+    }
+
+    let mut total = resp
         .headers()
         .get(reqwest::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(0);
-    let total = if total > 0 { total } else { declared };
+    if let Some(cr) = resp
+        .headers()
+        .get("content-range")
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some((_, tail)) = cr.rsplit_once('/') {
+            if let Ok(n) = tail.parse::<u64>() {
+                total = n;
+            }
+        }
+    }
+    let declared = total;
+    if total == 0 {
+        return Err("无法获取文件长度".into());
+    }
 
     let tmp = append_ext(dest_base, "part");
     let mut file = std::fs::File::create(&tmp).map_err(|e| format!("创建临时文件失败: {e}"))?;

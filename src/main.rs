@@ -731,6 +731,17 @@ async fn download_one(
 
     let mut row = Value::Null;
     let mut source = "—".to_string();
+    // skip-existing 判定提到取址前：重复下载从 1-4 次 RTT → O(1) stat（C P0）
+    if !opts.only_lrc && opts.skip_existing {
+        let audio_base = output.join(sanitize(&name));
+        if ["mp3", "flac", "m4a", "wav", "ogg"]
+            .iter()
+            .any(|e| crate::download::append_ext(&audio_base, e).exists())
+        {
+            result.skipped = Some("文件已存在".into());
+            return result;
+        }
+    }
     if !opts.only_lrc {
         let spin = ui::Spinner::start(format!("取址 · {}", track.title));
         let (r, src, reason, kind) = fetch_row(
@@ -771,14 +782,7 @@ async fn download_one(
 
     if !opts.only_lrc {
         let audio_base = output.join(sanitize(&name));
-        if opts.skip_existing
-            && ["mp3", "flac", "m4a", "wav", "ogg"]
-                .iter()
-                .any(|e| crate::download::append_ext(&audio_base, e).exists())
-        {
-            result.skipped = Some("文件已存在".into());
-            return result;
-        }
+        // skip-existing 已在取址前判定（见上），此处只算路径供 dry-run/下载用
 
         if opts.dry_run {
             // TTY 下按屏宽截断防折行打乱表格（管道保持全宽便于机器读取）
