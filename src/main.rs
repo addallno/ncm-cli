@@ -4261,10 +4261,19 @@ async fn refresh_entry(
     abs: usize,
     old: &PlaySrc,
     count: u64,
+    fetched_at: &mut std::collections::HashMap<u64, std::time::Instant>,
 ) -> RefreshResult {
     let PlaySrc::Url(old_url) = old else {
         return RefreshResult::Same; // 本地文件无过期问题
     };
+    // TTL：5 分钟内取过址直接跳过——链接 ~10min 才过期，60s 窗口重刷
+    // 同一曲 10-40 次约 90% 是浪费（暂停长队列更是一轮 Θ(n) 串行取址饱和）
+    if fetched_at
+        .get(&id)
+        .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(300))
+    {
+        return RefreshResult::Same;
+    }
     // 取新链 6s 总超时：官方 API/第三方挂起时不再冻结 guard（回退跳转、
     // 暂停保鲜、续喂都被这一步拖死过），超时用旧链继续（跳转仍要发生）
     let Ok(fetched) = tokio::time::timeout(
@@ -4324,6 +4333,7 @@ async fn refresh_entry(
     if let Some(slot) = srcs.write().unwrap_or_else(|e| e.into_inner()).get_mut(abs) {
         *slot = PlaySrc::Url(new_url);
     }
+    fetched_at.insert(id, std::time::Instant::now()); // 换链成功记时间戳，TTL 内免重取
     RefreshResult::Replaced
 }
 
@@ -4374,6 +4384,9 @@ async fn guard_loop(
     let mut last_refresh = tokio::time::Instant::now() - std::time::Duration::from_secs(60);
     let mut last_back = tokio::time::Instant::now(); // 播放中前 3 首回退预热计时
     let mut refresh_supported = true; // mpv 不支持 insert-at 时关闭暂停刷新（提示一次）
+                                      // 曲 id → 最近取址时刻：refresh_entry TTL 判据（5min 内免重取）
+    let mut url_fetched: std::collections::HashMap<u64, std::time::Instant> =
+        std::collections::HashMap::new();
     let mut desynced = false; // 队列漂移（count 不等/修复失败）：短路换链与保鲜，对齐即清
     let mut repair_fails: u32 = 0; // 连续修复失败计数：>5 转静默（保自愈重试不刷屏）
     let mut was_aligned = true; // 上轮对齐态：漂移提示只在状态迁移时报一次
@@ -4660,6 +4673,7 @@ async fn guard_loop(
                     abs,
                     &old,
                     count,
+                    &mut url_fetched,
                 )
                 .await
                 {
@@ -4722,6 +4736,7 @@ async fn guard_loop(
                     abs,
                     &old,
                     count,
+                    &mut url_fetched,
                 )
                 .await
                 {
@@ -4778,6 +4793,7 @@ async fn guard_loop(
                     abs,
                     &old,
                     count,
+                    &mut url_fetched,
                 )
                 .await
                 {
