@@ -622,6 +622,9 @@ const SPINNER_FRAMES: [&str; 8] = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "�
 pub struct Spinner {
     label: String,
     stop: Arc<AtomicBool>,
+    /// 唤醒信号（Mutex 仅作 Condvar 配对无数据）：shutdown notify 让线程
+    /// 立即退出 sleep，join 不再平均等 45ms（每首约 3 个 spinner）
+    signal: Arc<(std::sync::Mutex<()>, std::sync::Condvar)>,
     handle: Option<std::thread::JoinHandle<()>>,
     tty: bool,
 }
@@ -631,6 +634,7 @@ impl Spinner {
         let mut s = Self {
             label: label.into(),
             stop: Arc::new(AtomicBool::new(false)),
+            signal: Arc::new((std::sync::Mutex::new(()), std::sync::Condvar::new())),
             handle: None,
             tty: is_tty() && !json_mode() && !quiet() && !concurrent(),
         };
@@ -643,6 +647,7 @@ impl Spinner {
         }
         if s.tty {
             let stop = Arc::clone(&s.stop);
+            let signal = Arc::clone(&s.signal);
             let label = s.label.clone();
             s.handle = Some(std::thread::spawn(move || {
                 let mut i = 0usize;
@@ -659,7 +664,15 @@ impl Spinner {
                     let _ = write!(out, "\r\x1b[K{line}");
                     let _ = out.flush();
                     i += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(90));
+                    // Condvar 等待：shutdown notify 立即唤醒（原 sleep 平均拖 45ms join）
+                    let (guard, _) = signal
+                        .1
+                        .wait_timeout(
+                            signal.0.lock().unwrap_or_else(|e| e.into_inner()),
+                            std::time::Duration::from_millis(90),
+                        )
+                        .unwrap_or_else(|e| e.into_inner());
+                    drop(guard);
                 }
             }));
         } else {
@@ -680,6 +693,8 @@ impl Spinner {
     pub fn shutdown(&mut self) {
         if let Some(handle) = self.handle.take() {
             self.stop.store(true, Ordering::Relaxed);
+            // 唤醒睡在 Condvar 上的线程：join 即时返回（不再等 90ms 帧间隔）
+            self.signal.1.notify_one();
             let _ = handle.join();
             let mut out = std::io::stdout();
             let _ = write!(out, "\r\x1b[K");
