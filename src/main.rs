@@ -188,9 +188,9 @@ enum Commands {
         /// 最多播放 N 首，0 为全部
         #[arg(help_heading = "队列", short = 'n', long, default_value_t = 0)]
         limit: u32,
-        /// 播放队列随机洗牌
-        #[arg(help_heading = "队列", long)]
-        shuffle: bool,
+        /// 初始播放模式 shuffle|heart|random-loop|list-loop|single-loop（默认 shuffle，播放中 Tab 循环切换）
+        #[arg(help_heading = "队列", short = 'T', long = "mode", value_name = "MODE", value_parser = ["shuffle", "heart", "random-loop", "list-loop", "single-loop"])]
+        mode: Option<String>,
         /// 指定播放器程序，探测 NCM_PLAYER、mpv、ffplay
         #[arg(help_heading = "播放器", long, value_name = "CMD")]
         player: Option<String>,
@@ -2387,7 +2387,7 @@ async fn run(cli: Cli) -> Result<i32> {
             daily,
             file,
             limit,
-            shuffle,
+            mode,
             player,
             quality,
             json,
@@ -2402,6 +2402,19 @@ async fn run(cli: Cli) -> Result<i32> {
             }
             let quality = quality.unwrap_or_else(config::default_quality);
             let _ = quality_br(&quality)?;
+            // 初始播放模式（#25）：-T > config play.mode > 默认 shuffle；
+            // set_play_mode 供 feed/Tab 读，mpv 启动参数在 args 构造处下发
+            let init_mode = mode
+                .as_deref()
+                .and_then(player::PlayMode::parse)
+                .or_else(|| {
+                    config::get("play.mode")
+                        .ok()
+                        .flatten()
+                        .and_then(|v| player::PlayMode::parse(&v))
+                })
+                .unwrap_or(player::PlayMode::Shuffle);
+            player::set_play_mode(init_mode);
             // 下载目录：-o > config download-dir > 当前目录（--save 与快捷下载共用）
             let out_dir = output
                 .clone()
@@ -2549,9 +2562,6 @@ async fn run(cli: Cli) -> Result<i32> {
             }
             if songs.is_empty() {
                 bail!("没有可播放的曲目");
-            }
-            if shuffle && songs.len() > 1 {
-                shuffle_by_time(&mut songs);
             }
             let tracks: Vec<Track> = songs.iter().map(Track::from_json).collect();
             let total = tracks.len();
@@ -2912,6 +2922,11 @@ async fn run(cli: Cli) -> Result<i32> {
             let mut args: Vec<String> = base_args.clone();
             let sock = player::socket_path();
             if is_mpv {
+                // 初始播放模式三属性（#25）：启动命令行下发免 IPC 时序竞态，
+                // 播放中 Tab 切换走 set_property（player::apply_play_mode）
+                for (k, v) in init_mode.props() {
+                    args.push(format!("--{k}={v}"));
+                }
                 // 抑制 mpv 状态/info 行防止刷屏（歌词底行或每首提示接管输出）；
                 // 只放行 error + 音频模块 warn，stderr 经 spawn_stderr_filter 过滤
                 // 后以 toast 打出（如无法识别音频设备），不再直写终端打乱 overlay
@@ -5167,22 +5182,6 @@ async fn guard_loop(
             count += 1;
             fed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-    }
-}
-
-/// 时间种子洗牌（xorshift64*，满足播放随机即可，无外部 rand 依赖）
-fn shuffle_by_time(v: &mut [Value]) {
-    let mut seed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0x9E37_79B9_7F4A_7C15)
-        | 1;
-    for i in (1..v.len()).rev() {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        let j = (seed as usize) % (i + 1);
-        v.swap(i, j);
     }
 }
 

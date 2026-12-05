@@ -267,6 +267,11 @@ pub fn all_keys() -> &'static [(&'static str, &'static str, &'static str)] {
         ("play.heart-symbol", "♥", "红心显示符号"),
         ("play.heat-symbol", "*", "热度显示符号"),
         ("play.show-liked", "true", "显示已喜欢标记 true|false"),
+        (
+            "play.mode",
+            "shuffle",
+            "初始播放模式 shuffle|heart|random-loop|list-loop|single-loop（播放中 Tab 切换）",
+        ),
         ("play.show-comments", "false", "显示评论 true|false"),
         (
             "download.jobs",

@@ -81,6 +81,96 @@ pub static USER_QUIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 pub static NAV_NOTIFY: std::sync::LazyLock<tokio::sync::Notify> =
     std::sync::LazyLock::new(tokio::sync::Notify::new);
 
+/// 播放模式（#25）：Tab 键循环 随机→心动→随机循环→列表循环→单曲循环→随机…
+/// mpv 侧 4 模式 = shuffle/loop-playlist/loop-file 三属性组合；心动模式属性按
+/// 随机序，数据源切换由 feed 层按本状态分流（intelligence 接口）
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PlayMode {
+    Shuffle,
+    Heart,
+    RandomLoop,
+    ListLoop,
+    SingleLoop,
+}
+
+impl PlayMode {
+    /// 循环顺序：shuffle → heart → random-loop → list-loop → single-loop → shuffle
+    pub fn next(self) -> Self {
+        match self {
+            Self::Shuffle => Self::Heart,
+            Self::Heart => Self::RandomLoop,
+            Self::RandomLoop => Self::ListLoop,
+            Self::ListLoop => Self::SingleLoop,
+            Self::SingleLoop => Self::Shuffle,
+        }
+    }
+    /// toast/日志显示名
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Shuffle => "随机播放",
+            Self::Heart => "心动模式",
+            Self::RandomLoop => "随机循环",
+            Self::ListLoop => "列表循环",
+            Self::SingleLoop => "单曲循环",
+        }
+    }
+    /// config/-T 使用的键值（kebab-case，与 help 文案一致）
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Shuffle => "shuffle",
+            Self::Heart => "heart",
+            Self::RandomLoop => "random-loop",
+            Self::ListLoop => "list-loop",
+            Self::SingleLoop => "single-loop",
+        }
+    }
+    /// 解析 config/-T 值；未知返回 None（调用方回退默认）
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "shuffle" => Some(Self::Shuffle),
+            "heart" => Some(Self::Heart),
+            "random-loop" => Some(Self::RandomLoop),
+            "list-loop" => Some(Self::ListLoop),
+            "single-loop" => Some(Self::SingleLoop),
+            _ => None,
+        }
+    }
+    /// mpv 三属性（启动参数与运行期 set_property 共用；值 = mpv 认的字面量）
+    /// 心动模式属性与随机一致（序随机），数据源差异在 feed 层
+    pub fn props(self) -> [(&'static str, &'static str); 3] {
+        let (sh, lp, lf) = match self {
+            Self::Shuffle | Self::Heart => ("yes", "no", "no"),
+            Self::RandomLoop => ("yes", "inf", "no"),
+            Self::ListLoop => ("no", "inf", "no"),
+            Self::SingleLoop => ("no", "no", "inf"),
+        };
+        [("shuffle", sh), ("loop-playlist", lp), ("loop-file", lf)]
+    }
+}
+
+/// 当前播放模式：Tab（overlay stdin 线程）写、feed/guard 读、启动初始化写
+pub static PLAY_MODE: std::sync::LazyLock<std::sync::RwLock<PlayMode>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(PlayMode::Shuffle));
+
+/// 读当前播放模式（锁中毒回退 Shuffle）
+pub fn play_mode() -> PlayMode {
+    *PLAY_MODE.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 设置当前播放模式（锁中毒按写入值恢复）
+pub fn set_play_mode(m: PlayMode) {
+    *PLAY_MODE.write().unwrap_or_else(|e| e.into_inner()) = m;
+}
+
+/// 把模式三属性下发给 mpv（运行期 Tab 切换用；启动初始值走命令行参数免时序竞态）
+pub async fn apply_play_mode(sock: &Path, m: PlayMode, req_id: &mut u64) {
+    for (k, v) in m.props() {
+        *req_id += 1;
+        let cmd = serde_json::json!({ "command": ["set_property", k, v] }).to_string();
+        let _ = ipc_send(sock, &cmd).await;
+    }
+}
+
 /// 终端 raw 模式守卫：播放期关掉内核回显与规范模式（字符不再被回显、无需等回车），
 /// ISIG 一并关（Ctrl+C 作为字节交给键盘接管走优雅退出，Drop 恢复 termios）；
 /// Drop（含 panic 路径）恢复原设置
@@ -185,6 +275,14 @@ pub fn spawn_key_reader(
                 continue;
             }
             match b {
+                b'\t' => {
+                    // Tab 切换播放模式（#25）：随机→心动→随机循环→列表循环→单曲循环
+                    let m = play_mode().next();
+                    set_play_mode(m);
+                    apply_play_mode(&sock, m, &mut req_id).await;
+                    crate::log::info("key", &format!("Tab 模式 → {}", m.key()));
+                    feedback(format!("模式 · {}", m.name()));
+                }
                 b' ' => {
                     req_id += 1;
                     let paused = ipc_get(&sock, "pause", req_id)
