@@ -751,6 +751,7 @@ async fn overlay_loop(
 
     let mut cur_idx: usize = 0;
     let mut last_line: Option<(String, Option<String>)> = None;
+    let mut last_sig: Option<LineSig> = None; // 歌词行比对签名（Copy，免逐事件 String clone）
     let mut last_sec: Option<u64> = None;
     let mut cur_t: f64 = 0.0;
     let mut dur: Option<f64> = None;
@@ -817,7 +818,7 @@ async fn overlay_loop(
         let next = tokio::time::timeout(Duration::from_millis(400), lines.next_line()).await;
         if CANVAS_DIRTY.swap(false, std::sync::atomic::Ordering::Relaxed) {
             let ts = tracks.read().unwrap_or_else(|e| e.into_inner());
-            let line = current_line(ts.as_slice(), cur_idx, cur_t);
+            let line = current_line(ts.as_slice(), cur_idx, cur_t).map(|(_, l)| l);
             let ltxt = line.as_ref().map(|(m, s)| (m.as_str(), s.as_deref()));
             print_row(
                 ts.as_slice(),
@@ -872,32 +873,35 @@ async fn overlay_loop(
                             pending_pos = None;
                         }
                         cur_t = t;
-                        // 每秒再查一次补取（去抖 6s 由 attempts 控制）：
-                        // 切曲事件补取失败/被跳过时，播放中会持续重试直到取到
-                        {
-                            let (tid, want_red, want_cmt) = {
-                                let ts = tracks.read().unwrap_or_else(|e| e.into_inner());
-                                match ts.get(cur_idx) {
-                                    Some(t) => (
-                                        t.id,
-                                        t.like_count.is_none(),
-                                        disp.show_comments && t.comment_count.is_none(),
-                                    ),
-                                    None => (0, false, false),
-                                }
+                        let sec = t as u64;
+                        // 一次读锁完成「补取判定+歌词行+重画」（原两段各拿一次读锁）；
+                        // 补取移进「秒变或歌词行变」分支——原每事件跑（20-60 次/s），
+                        // attempts 3s 去抖下纯属空转，注释本意就是每秒一次
+                        let ts = tracks.read().unwrap_or_else(|e| e.into_inner());
+                        let got = current_line(ts.as_slice(), cur_idx, t);
+                        let sig = got.as_ref().map(|(s, _)| *s);
+                        if sig != last_sig || last_sec != Some(sec) {
+                            // 切曲补取失败/被跳过时，播放中按秒重试直到取到
+                            let (tid, want_red, want_cmt) = match ts.get(cur_idx) {
+                                Some(tk) => (
+                                    tk.id,
+                                    tk.like_count.is_none(),
+                                    disp.show_comments && tk.comment_count.is_none(),
+                                ),
+                                None => (0, false, false),
                             };
                             spawn_backfill(ncm, tracks, &attempts, tid, want_red, want_cmt);
-                        }
-                        let ts = tracks.read().unwrap_or_else(|e| e.into_inner());
-                        let line = current_line(ts.as_slice(), cur_idx, t);
-                        let sec = t as u64;
-                        if line != last_line || last_sec != Some(sec) {
-                            last_line = line.clone();
+                            last_sig = sig;
                             last_sec = Some(sec);
-                            let ltxt = line
-                                .as_ref()
-                                .map(|(main, sub)| (main.as_str(), sub.as_deref()));
-                            print_row(ts.as_slice(), cur_idx, ltxt, Some(t), dur, liked, disp);
+                            // 比对用 Copy 的 sig，行真变了才 move owned 进 last_line
+                            if let Some((_, line)) = got {
+                                let ltxt = Some((line.0.as_str(), line.1.as_deref()));
+                                print_row(ts.as_slice(), cur_idx, ltxt, Some(t), dur, liked, disp);
+                                last_line = Some(line);
+                            } else {
+                                print_row(ts.as_slice(), cur_idx, None, Some(t), dur, liked, disp);
+                                last_line = None;
+                            }
                         }
                     }
                 }
@@ -993,10 +997,26 @@ async fn overlay_loop(
 
 /// 二分查找当前时间对应的歌词行；无命中返回 None
 #[cfg(unix)]
-fn current_line(tracks: &[LyricTrack], idx: usize, t: f64) -> Option<(String, Option<String>)> {
+/// 歌词行比对签名（Copy）：热路径逐事件比对免 String clone——
+/// 行没变就不重建 last_line/不重画，只有真正换行才 move owned 进存储
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum LineSig {
+    /// 歌名占位（无歌词/前奏/停留超 30s 过期）
+    Label,
+    /// 原文+译文成对行（下标对）
+    Pair(usize, usize),
+    /// 单行（下标）
+    Single(usize),
+}
+
+fn current_line(
+    tracks: &[LyricTrack],
+    idx: usize,
+    t: f64,
+) -> Option<(LineSig, (String, Option<String>))> {
     let track = tracks.get(idx)?;
     if track.lines.is_empty() {
-        return Some((track.label.clone(), None)); // 无歌词 → 歌名占位
+        return Some((LineSig::Label, (track.label.clone(), None))); // 无歌词 → 歌名占位
     }
     // 找到最后一个 t_line <= t 的行（容忍 seek 回退）
     let mut lo = 0usize;
@@ -1010,19 +1030,22 @@ fn current_line(tracks: &[LyricTrack], idx: usize, t: f64) -> Option<(String, Op
         }
     }
     if lo == 0 && track.lines[0].0 > t {
-        return Some((track.label.clone(), None)); // 前奏段
+        return Some((LineSig::Label, (track.label.clone(), None))); // 前奏段
     }
     let i = lo - 1;
     let (ts, text) = &track.lines[i];
     // 停留超过 30s 视为该行已过期（长间隔），回退歌名占位
     if t - ts > 30.0 {
-        return Some((track.label.clone(), None));
+        return Some((LineSig::Label, (track.label.clone(), None)));
     }
     // 网易 lrc 原文/译文同刻成对（稳定排序后原文在前）：前条=原文，当前=译文
     if i >= 1 && track.lines[i - 1].0 == track.lines[i].0 {
-        Some((track.lines[i - 1].1.clone(), Some(text.clone())))
+        Some((
+            LineSig::Pair(i - 1, i),
+            (track.lines[i - 1].1.clone(), Some(text.clone())),
+        ))
     } else {
-        Some((text.clone(), None))
+        Some((LineSig::Single(i), (text.clone(), None)))
     }
 }
 
@@ -1375,10 +1398,10 @@ mod tests {
             (10.0, "译文行".into()),
             (20.0, "下一句".into()),
         ]);
-        let (main, sub) = current_line(std::slice::from_ref(&t), 0, 10.5).unwrap();
+        let (_, (main, sub)) = current_line(std::slice::from_ref(&t), 0, 10.5).unwrap();
         assert_eq!(main, "原文行");
         assert_eq!(sub.as_deref(), Some("译文行"));
-        let (main2, sub2) = current_line(std::slice::from_ref(&t), 0, 21.0).unwrap();
+        let (_, (main2, sub2)) = current_line(std::slice::from_ref(&t), 0, 21.0).unwrap();
         assert_eq!(main2, "下一句");
         assert!(sub2.is_none());
     }
@@ -1387,7 +1410,7 @@ mod tests {
     #[test]
     fn label_fallback_has_no_sub() {
         let t = track(vec![(30.0, "第一句".into())]);
-        let (main, sub) = current_line(std::slice::from_ref(&t), 0, 5.0).unwrap();
+        let (_, (main, sub)) = current_line(std::slice::from_ref(&t), 0, 5.0).unwrap();
         assert_eq!(main, "占位歌名");
         assert!(sub.is_none());
     }
