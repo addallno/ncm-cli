@@ -2472,24 +2472,63 @@ async fn run(cli: Cli) -> Result<i32> {
                 descs.push("每日推荐".to_string());
                 songs.extend(s);
             }
+            // #23/#24：单目标失败记录后继续（仿 run_batch），首个空结果不再整断垮掉；
+            // 纯数字目标 id 查询失败/空 → 降级当关键词搜索（数字歌名场景，有效 id 仍优先）
+            let mut target_errs: Vec<String> = Vec::new();
             for t in &targets {
                 let batch: Vec<Value> = if is_target_like(t) {
-                    let (found, d) = resolve_target(&ncm, t, false, limit as usize).await?;
-                    if found.is_empty() {
-                        bail!("“{d}” 没有可播放的曲目");
+                    let id_res = resolve_target(&ncm, t, false, limit as usize).await;
+                    let is_num = !t.is_empty() && t.chars().all(|c| c.is_ascii_digit());
+                    match id_res {
+                        Ok((found, d)) if !found.is_empty() => {
+                            descs.push(d);
+                            found
+                        }
+                        other => {
+                            if is_num {
+                                let n = if limit > 0 { limit } else { 1 };
+                                match ncm.search(t, n).await {
+                                    Ok(f) if !f.is_empty() => {
+                                        descs.push(format!("搜索 “{t}”"));
+                                        f
+                                    }
+                                    _ => {
+                                        target_errs.push(format!("未搜索到结果: {t}"));
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                match other {
+                                    Ok((_, d)) => {
+                                        target_errs.push(format!("“{d}” 没有可播放的曲目"));
+                                    }
+                                    Err(e) => target_errs.push(format!("{t}: {e:#}")),
+                                }
+                                continue;
+                            }
+                        }
                     }
-                    descs.push(d);
-                    found
                 } else {
                     let n = if limit > 0 { limit } else { 1 };
-                    let found = ncm.search(t, n).await?;
-                    if found.is_empty() {
-                        bail!("未搜索到结果: {t}");
+                    match ncm.search(t, n).await {
+                        Ok(found) if !found.is_empty() => {
+                            descs.push(format!("搜索 “{t}”"));
+                            found
+                        }
+                        Ok(_) => {
+                            target_errs.push(format!("未搜索到结果: {t}"));
+                            continue;
+                        }
+                        Err(e) => {
+                            target_errs.push(format!("{t}: {e:#}"));
+                            continue;
+                        }
                     }
-                    descs.push(format!("搜索 “{t}”"));
-                    found
                 };
                 songs.extend(batch);
+            }
+            for e in &target_errs {
+                ui::fail(&format!("目标解析失败 · {e}"));
             }
             // 纯 --roam（无其它目标）：私人FM 首批即队列
             if songs.is_empty() && roam {
