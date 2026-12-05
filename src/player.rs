@@ -995,10 +995,9 @@ async fn overlay_loop(
     Ok(())
 }
 
-/// 二分查找当前时间对应的歌词行；无命中返回 None
-#[cfg(unix)]
 /// 歌词行比对签名（Copy）：热路径逐事件比对免 String clone——
 /// 行没变就不重建 last_line/不重画，只有真正换行才 move owned 进存储
+#[cfg(unix)]
 #[derive(Debug, PartialEq, Clone, Copy)]
 enum LineSig {
     /// 歌名占位（无歌词/前奏/停留超 30s 过期）
@@ -1009,6 +1008,8 @@ enum LineSig {
     Single(usize),
 }
 
+/// 二分查找当前时间对应的歌词行；无命中返回 None
+#[cfg(unix)]
 fn current_line(
     tracks: &[LyricTrack],
     idx: usize,
