@@ -514,6 +514,27 @@ impl Ncm {
         Ok(v["data"].as_array().cloned().unwrap_or_default())
     }
 
+    /// 心动模式 `/playmode/intelligence/list`（#25 批B，C12 调查的另一条端点）：
+    /// 从 songId 出发推荐相似曲；`type=from` = 按歌推荐。返回结构两层 data
+    /// （envelope.data.data）与单层 data 都兼容（接口版本差异，空则回退外层）
+    pub async fn intelligence_songs(&self, song_id: u64, limit: u32) -> Result<Vec<Value>> {
+        let biz = serde_json::Map::from_iter([
+            ("songId".into(), json!(song_id.to_string())),
+            ("limit".into(), json!(limit.to_string())),
+            ("type".into(), json!("from")),
+        ]);
+        let v = self.post_eapi("/playmode/intelligence/list", biz).await?;
+        let code = v["code"].as_i64().unwrap_or(-1);
+        if code != 200 {
+            anyhow::bail!("心动模式失败 code={code}（需登录：ncm login）");
+        }
+        Ok(v["data"]["data"]
+            .as_array()
+            .or_else(|| v["data"].as_array())
+            .cloned()
+            .unwrap_or_default())
+    }
+
     /// 歌曲评论（明文读接口，可匿名）；返回 (热门评论列表, 总数)
     pub async fn song_comments(&self, song_id: u64, limit: u32) -> Result<(Vec<Value>, u64)> {
         let v = self

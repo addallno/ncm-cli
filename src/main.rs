@@ -5036,14 +5036,38 @@ async fn guard_loop(
             if !roam {
                 continue;
             }
-            let fm = tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                ncm.radio_songs(&config::fm_mode(), &config::fm_scene(), config::fm_limit()),
-            )
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .unwrap_or_default(); // 超时/错误按空批处理（下轮重试，防 guard 冻结）
+            // 心动模式（#25 批B）：续入数据源换 intelligence（songId=当前曲 id，
+            // 从正在播的曲推荐相似）；拿不到当前曲或失败回退私人FM
+            // 心动：songId=当前曲 id，从正在播的曲推荐相似；拿不到当前曲
+            // 或接口失败/空 → 下方回退私人FM（防接口挂了漫游停摆）
+            let mut fm = Vec::new();
+            if player::play_mode() == player::PlayMode::Heart {
+                let cur_id = queue
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(pos as usize)
+                    .map(|(id, _, _)| *id);
+                if let Some(id) = cur_id {
+                    fm = tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        ncm.intelligence_songs(id, config::fm_limit()),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .unwrap_or_default();
+                }
+            }
+            if fm.is_empty() {
+                fm = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    ncm.radio_songs(&config::fm_mode(), &config::fm_scene(), config::fm_limit()),
+                )
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or_default(); // 超时/错误按空批处理（下轮重试，防 guard 冻结）
+            }
             if fm.is_empty() {
                 tokio::time::sleep(std::time::Duration::from_secs(10)).await;
                 continue;
