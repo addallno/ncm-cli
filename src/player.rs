@@ -162,7 +162,9 @@ pub fn set_play_mode(m: PlayMode) {
     *PLAY_MODE.write().unwrap_or_else(|e| e.into_inner()) = m;
 }
 
-/// 把模式三属性下发给 mpv（运行期 Tab 切换用；启动初始值走命令行参数免时序竞态）
+/// 把模式三属性下发给 mpv（运行期 Tab 切换用；启动初始值走命令行参数免时序竞态）。
+/// cfg(unix)：内部走 ipc_send（unix-only），与 stdin 键盘接管同域
+#[cfg(unix)]
 pub async fn apply_play_mode(sock: &Path, m: PlayMode, req_id: &mut u64) {
     for (k, v) in m.props() {
         *req_id += 1;
