@@ -810,6 +810,9 @@ async fn download_one(
         let started = Instant::now();
         let mut first_progress = true;
         let mut last_bucket: i32 = -1;
+        // tty 进度行 150ms 节流（初值回拨 1s 保证首帧即画）：chunk 回调 20-60 次/s，
+        // 6-7 帧/s 已足够流畅，免每 chunk 一次 ioctl/分配/写（C 优化报告 18）
+        let mut last_draw = Instant::now() - std::time::Duration::from_secs(1);
 
         let mut cb = |done: u64, total_bytes: u64| {
             if first_progress {
@@ -822,8 +825,14 @@ async fn download_one(
             } else {
                 0
             };
-            let force = !ui::is_tty() && (bucket != last_bucket || done >= total_bytes);
-            if ui::is_tty() || force {
+            let is_final = total_bytes > 0 && done >= total_bytes;
+            let force = !ui::is_tty() && (bucket != last_bucket || is_final);
+            let tty_draw = ui::is_tty()
+                && (is_final || last_draw.elapsed() >= std::time::Duration::from_millis(150));
+            if tty_draw || force {
+                if tty_draw {
+                    last_draw = Instant::now();
+                }
                 last_bucket = bucket;
                 let text = ui::progress_line(done, total_bytes, started);
                 live.update(&text, force);
@@ -2125,16 +2134,28 @@ async fn run(cli: Cli) -> Result<i32> {
             let types = searchtype::dedup_types(types);
             let ncm = Ncm::with_cookie(auth.as_deref())?;
             let qs = searchtype::quotas(limit, types.len());
-            let mut groups: Vec<(u32, Vec<(u32, Value)>)> = Vec::new();
-            for (&ty, &q) in types.iter().zip(&qs) {
-                // 配额 0 = 不限，请求上限 100
-                let mut items = ncm
-                    .search_typed(&kw, ty, if q == 0 { 100 } else { q })
-                    .await?;
-                // 服务端不遵守 limit 时按配额截断（JSON 与表格分支共用此处）
-                searchtype::truncate_to_quota(&mut items, q);
-                groups.push((ty, items));
-            }
+            // 多 type 并发发（join_all 保序）：原串行 for-await 每 type 一个 RTT
+            let futs: Vec<_> = types
+                .iter()
+                .zip(&qs)
+                .map(|(&ty, &q)| {
+                    let ncm = ncm.clone();
+                    let kw = kw.clone();
+                    async move {
+                        // 配额 0 = 不限，请求上限 100
+                        let mut items = ncm
+                            .search_typed(&kw, ty, if q == 0 { 100 } else { q })
+                            .await?;
+                        // 服务端不遵守 limit 时按配额截断（JSON 与表格分支共用此处）
+                        searchtype::truncate_to_quota(&mut items, q);
+                        anyhow::Ok((ty, items))
+                    }
+                })
+                .collect();
+            let groups: Vec<(u32, Vec<(u32, Value)>)> = futures_util::future::join_all(futs)
+                .await
+                .into_iter()
+                .collect::<anyhow::Result<_>>()?;
             let total: usize = groups.iter().map(|(_, v)| v.len()).sum();
             if opts.json {
                 if groups.len() == 1 {
