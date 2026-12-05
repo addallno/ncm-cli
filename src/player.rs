@@ -29,8 +29,6 @@ pub struct LyricTrack {
     pub comment_count: Option<u64>,
     /// comment_count 是否已尝试补取且成功（失败不置位，同 red_fetched）
     pub cmt_fetched: bool,
-    /// 元数据时长（ms）：与 mpv duration 对账（±5s）预警索引错位，0=未知不查
-    pub duration_ms: u64,
 }
 
 /// 播放会话共享红心状态：已收藏曲 id 集合 + 红心歌单 id。
@@ -755,10 +753,6 @@ async fn overlay_loop(
     let mut last_sec: Option<u64> = None;
     let mut cur_t: f64 = 0.0;
     let mut dur: Option<f64> = None;
-    // duration 对账：mpv 两事件到达顺序不定（duration 可能先于 playlist-pos），
-    // pending 标志保证任一顺序下都用「新时长 × 新 cur_idx」配对；同首只告警一次
-    let mut dur_check_pending = false;
-    let mut warned_mismatch: Option<usize> = None;
     // 列表操作（reconcile remove/insert）会改 playlist-pos 数字但音频不换：此时
     // ts[cur_idx] 仍对应当前音频，若跟着 pos 改 idx 会歌名/元数据错位。判据：
     // 真换曲必伴随 time-pos 归零（observe 事件顺序不定，两种都兜）——
@@ -781,9 +775,8 @@ async fn overlay_loop(
             last_sec = None;
             cur_t = 0.0;
             dur = None;
-            dur_check_pending = true; // 等本曲 duration 到达后与元数据对账
-                                      // 歌单/搜索来源 Track 无 likeCount/评论数：切曲时发起后台
-                                      // 补取（2s 超时不阻塞事件循环，按曲 id 去抖 6s，失败自动重试）
+            // 歌单/搜索来源 Track 无 likeCount/评论数：切曲时发起后台
+            // 补取（2s 超时不阻塞事件循环，按曲 id 去抖 6s，失败自动重试）
             {
                 let (tid, want_red, want_cmt) = {
                     let ts = tracks.read().unwrap_or_else(|e| e.into_inner());
@@ -908,29 +901,9 @@ async fn overlay_loop(
                 Some("duration") => {
                     dur = ev["data"].as_f64().filter(|d| *d > 0.0);
                     let ts = tracks.read().unwrap_or_else(|e| e.into_inner());
-                    // 曲目信息与实际音频对账（±5s）：索引错位/元数据错位兜底告警。
-                    // pending 由 playlist-pos 置位（duration 可能先于 playlist-pos 到达，
-                    // 那时 cur_idx 仍是旧值，跳过本次宁缺勿滥；同首只告警一次）
-                    if dur_check_pending {
-                        dur_check_pending = false;
-                        if let Some(d) = dur {
-                            if let Some(t) = ts.get(cur_idx) {
-                                if t.duration_ms > 0
-                                    && warned_mismatch != Some(cur_idx)
-                                    && (d * 1000.0 - t.duration_ms as f64).abs() > 5000.0
-                                {
-                                    warned_mismatch = Some(cur_idx);
-                                    // 走 toast（FEEDBACK 行 2s 自动消失）而非清底行打滚动区——
-                                    // 打屏会插进歌词块打乱 overlay（m0216 用户实测反馈）
-                                    toast(&format!(
-                                        "⚠ 曲目信息与实际音频不符（元数据 {}s / 实际 {}s）",
-                                        t.duration_ms / 1000,
-                                        d as u64
-                                    ));
-                                }
-                            }
-                        }
-                    }
+                    // duration 对账已删（#20）：时长是易变属性（漫游元数据偏差/试听
+                    // 截断/广告头），±5s 代理误报 358/400；错位检测改由 guard 每 60s
+                    // URL 真值全量抽检兜底（强标识，count 相等也查）
                     print_row(
                         ts.as_slice(),
                         cur_idx,
@@ -1402,7 +1375,6 @@ mod tests {
             red_fetched: false,
             comment_count: None,
             cmt_fetched: false,
-            duration_ms: 0,
         }
     }
 

@@ -2704,7 +2704,6 @@ async fn run(cli: Cli) -> Result<i32> {
                             red_fetched: false,
                             comment_count: None,
                             cmt_fetched: false,
-                            duration_ms: t.duration_ms,
                         })
                         .collect();
                     Some(std::sync::Arc::new(std::sync::RwLock::new(lts)))
@@ -4501,6 +4500,7 @@ async fn guard_loop(
     let mut last_repair_at = tokio::time::Instant::now() - std::time::Duration::from_secs(60); // 上次修复尝试时刻：失败态指数退避基准
     let mut last_detail: (usize, usize) = (usize::MAX, usize::MAX); // 上次详情日志的 (n_del,n_add)：形状不变不重打（A P1-4）
     let mut was_aligned = true; // 上轮对齐态：漂移提示只在状态迁移时报一次
+    let mut last_sample_at = tokio::time::Instant::now(); // 上次等长抽检时刻（#20）：启动 60s 后才首抽，防 srcs 未填满误报
     let mut last_logged_pos: i64 = -2; // 上次入日志的 pos（-2=哨兵）：pos 变化=切曲事件
                                        // insert-at 能力判定：发送成功但复读长度零变化连续 3 次 = mpv 无此子命令
                                        //（0.37 回 invalid parameter 且 ipc_send 不读响应，旧版会无限重试刷屏）
@@ -4561,11 +4561,53 @@ async fn guard_loop(
         //（常态轮零额外 IPC，< > 跳转亚秒响应）；count 不等 = 残影/缺项真漂移，
         // 拉全量做集合差修复（playlist_set_diff 总可判定，消除旧两指针
         //「URL 差异无法归类」的静默放行与误报）；toast 只在状态迁移时报
-        if count != srcs_len {
+        // count 相等也低频抽检（#20）：count 守门漏掉的等长错位（换序/半更新），
+        // 拉全量用 URL 真值 set_diff 兜底——替代已删的 duration 弱代理对账
+        //（易变属性当标识误报 358/400，强标识 60s 一次成本可忽略）
+        let mut sample_hit = false;
+        if count == srcs_len && last_sample_at.elapsed() >= std::time::Duration::from_secs(60) {
+            last_sample_at = tokio::time::Instant::now();
+            req_id += 1;
+            if let Some(pl) = player::ipc_get(&sock, "playlist", req_id).await {
+                let files: Vec<String> = pl
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|e| e["filename"].as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let expect: Vec<String> = srcs
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .map(|s| s.loc())
+                    .collect();
+                let (phantoms, missing) = playlist_set_diff(&files, &expect);
+                if !phantoms.is_empty() || !missing.is_empty() {
+                    sample_hit = true;
+                    log::info(
+                        "reconcile",
+                        &format!(
+                            "抽检命中：等长错位 files={} expect={} del={} add={}",
+                            files.len(),
+                            expect.len(),
+                            phantoms.len(),
+                            missing.len()
+                        ),
+                    );
+                }
+            }
+        }
+        if count != srcs_len || sample_hit {
             if was_aligned {
-                player::toast(&format!(
-                    "检测到队列漂移（mpv {count} vs 内部 {srcs_len}），修复中…"
-                ));
+                if sample_hit {
+                    player::toast("检测到队列漂移（等长错位），修复中…");
+                } else {
+                    player::toast(&format!(
+                        "检测到队列漂移（mpv {count} vs 内部 {srcs_len}），修复中…"
+                    ));
+                }
             }
             if insert_unsupported {
                 // 已判定 mpv 无法补缺项：停止重试防刷屏（旧版无限重试之弊），
@@ -5072,7 +5114,6 @@ async fn guard_loop(
                         red_fetched: false,
                         comment_count: None,
                         cmt_fetched: false,
-                        duration_ms: t.duration_ms,
                     });
             }
             queue.write().unwrap_or_else(|e| e.into_inner()).push((
