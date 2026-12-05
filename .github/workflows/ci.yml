@@ -84,6 +84,10 @@ jobs:
           done
           cd dist && for f in *; do case "$f" in *.exe) ;; *) gzip -kf "$f";; esac; done
           ls -la
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
       # aarch64 musl 静态二进制 scp 到远端 Termux（与 fqdt 同机同 key）
       - name: Deploy（aarch64 → 远端 ~/cmd/ncm）
         env:
