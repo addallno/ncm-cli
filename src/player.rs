@@ -1217,8 +1217,8 @@ fn print_row(
     if !std::io::stderr().is_terminal() {
         return;
     }
-    // 持画布锁：与 toast/清行互斥，防交错写打乱多行状态
-    let _g = canvas_lock();
+    // 注意：画布锁在下方「回移+写入」处才取——行构建/truncate/分配全在锁外，
+    // 终端卡顿时锁内只剩拼装与一次 eprint，toast/清行不再排队等构建（B 热路径 3）
     let total = tracks.len();
     let track = tracks.get(idx);
     let name = track.map(|t| t.label.as_str()).unwrap_or("");
@@ -1285,10 +1285,23 @@ fn print_row(
     }
     // 按键就地反馈（音量/暂停）：状态栏右侧空一格拼接，2s 后自动消失
     let fb = feedback_now();
-    // 按 stderr 实际终端宽度算预算（写死 60 会在宽屏截太短、窄屏换行叠影）
-    let term_w = terminal_size::terminal_size_of(std::io::stderr())
-        .map(|(w, _)| w.0 as usize)
-        .unwrap_or(80);
+    // 按 stderr 实际终端宽度算预算（写死 60 会在宽屏截太短、窄屏换行叠影）；
+    // 500ms 缓存（原每帧 ioctl，20-60 帧/s 下纯开销），拖窗口 resize 最迟半秒生效
+    let term_w = {
+        static TW: std::sync::Mutex<(Option<std::time::Instant>, usize)> =
+            std::sync::Mutex::new((None, 80));
+        let mut tw = TW.lock().unwrap_or_else(|e| e.into_inner());
+        if tw
+            .0
+            .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(500))
+        {
+            tw.1 = terminal_size::terminal_size_of(std::io::stderr())
+                .map(|(w, _)| w.0 as usize)
+                .unwrap_or(80);
+            tw.0 = Some(std::time::Instant::now());
+        }
+        tw.1
+    };
     // 行1 状态栏：prefix + gap + 状态段 + toast，超宽右截（toast 先被截，状态段保左）
     let gap = if meta.is_empty() {
         " ".to_string()
@@ -1321,6 +1334,8 @@ fn print_row(
         )
     });
     use std::sync::atomic::Ordering::Relaxed;
+    // 持画布锁：与 toast/清行互斥，防交错写打乱多行状态（构建已在锁外完成）
+    let _g = canvas_lock();
     let mut out = String::new();
     // 回移到首行（旧行深 >1 时上移 行深-1），逐行清后重画
     let prev = OVERLAY_ROWS.load(Relaxed);
