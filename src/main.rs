@@ -963,13 +963,31 @@ async fn download_one(
                 .map(str::to_owned);
         }
         match pic {
-            Some(url) => match ncm.fetch_bytes(&url, 8 * 1024 * 1024).await {
-                Ok(bytes) => Some(bytes),
-                Err(e) => {
-                    ui::info(&format!("封面下载失败（不影响文件）: {e}"));
-                    None
+            Some(url) => {
+                // 放宽（TODO #22 用户：总是报封面失败但实际可写）：尝试序列 =
+                // 原样 → http 换 https（部分网络拒明文）→ 等 500ms 再原样（瞬时网络抖动）
+                let https_url = url.replace("http://", "https://");
+                let mut tries: Vec<String> = vec![url.clone()];
+                if https_url != url {
+                    tries.push(https_url);
                 }
-            },
+                tries.push(url);
+                let mut last_err: Option<anyhow::Error> = None;
+                for (i, u) in tries.into_iter().enumerate() {
+                    if i > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    }
+                    match ncm.fetch_bytes(&u, 8 * 1024 * 1024).await {
+                        Ok(bytes) => return Some(bytes),
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                ui::info(&format!(
+                    "封面下载失败（不影响文件）: {}",
+                    last_err.map(|e| e.to_string()).unwrap_or_default()
+                ));
+                None
+            }
             None => {
                 ui::info("该曲无封面信息，跳过嵌入");
                 None
@@ -989,17 +1007,27 @@ async fn download_one(
         result.source = source;
     }
 
-    // 标签统一在歌词/封面就绪后写入
+    // 标签统一在歌词/封面就绪后写入；瞬时失败（句柄/占用）隔 200ms 重试一次
+    //（TODO #22 用户：报写入失败但实际可写）
     if let Some(p) = &result.audio {
-        if let Err(e) = tags::write_tags(
-            std::path::Path::new(p),
-            &track.title,
-            &track.artists,
-            &track.album,
-            embed_lyrics.as_deref(),
-            embed_cover.as_deref(),
-            Some(track.id),
-        ) {
+        let path = std::path::Path::new(p);
+        let attempt = || {
+            tags::write_tags(
+                path,
+                &track.title,
+                &track.artists,
+                &track.album,
+                embed_lyrics.as_deref(),
+                embed_cover.as_deref(),
+                Some(track.id),
+            )
+        };
+        let mut res = attempt();
+        if res.is_err() {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            res = attempt();
+        }
+        if let Err(e) = res {
             ui::info(&format!("标签写入失败（不影响文件）: {e}"));
         }
     }

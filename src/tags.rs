@@ -72,14 +72,20 @@ pub fn write_tags(
     }
     if let Some(data) = cover.filter(|d| !d.is_empty()) {
         // 规格化失败只跳过封面，标题/歌词等已设字段照常落盘
-        if let Some(prepared) = prepare_cover(data) {
-            tag.remove_picture_type(PictureType::CoverFront);
-            tag.push_picture(Picture::new_unchecked(
-                PictureType::CoverFront,
-                Some(MimeType::Jpeg),
-                Some("Cover".to_string()),
-                prepared,
-            ));
+        match prepare_cover(data) {
+            Some(prepared) => {
+                tag.remove_picture_type(PictureType::CoverFront);
+                tag.push_picture(Picture::new_unchecked(
+                    PictureType::CoverFront,
+                    Some(MimeType::Jpeg),
+                    Some("Cover".to_string()),
+                    prepared,
+                ));
+            }
+            None => {
+                // 非静默（TODO #22）：让用户知道封面没嵌入而非以为写成功了
+                crate::ui::info("封面规格化失败（图片解码/压缩），跳过封面嵌入");
+            }
         }
     }
 

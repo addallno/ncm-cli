@@ -36,16 +36,27 @@ pub fn config_path() -> std::path::PathBuf {
 /// (mtime, 配置副本)：mtime 相等即缓存命中
 type ConfigCache = (Option<std::time::SystemTime>, Map<String, Value>);
 
+/// 读配置 mtime 缓存（模块级：save/fresh 写盘后主动失效，防 mtime 分辨率
+/// 不足同秒命中旧值——并行测试曾因此读到上一个用例的残留配置）
+static CONFIG_CACHE: std::sync::LazyLock<std::sync::Mutex<ConfigCache>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new((None, Map::new())));
+
+/// 写盘后主动失效缓存：哨兵 mtime（UNIX_EPOCH）保证不与任何真实文件 mtime 相等
+fn invalidate_cache() {
+    let mut cache = CONFIG_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.0 = Some(std::time::UNIX_EPOCH);
+    cache.1 = Map::new();
+}
+
 /// 读全部配置（不存在或损坏按空配置处理）
 /// mtime 缓存：文件未变直接返回内存副本（get/set 高频路径免重复读盘+解析）；
-/// stat 每次仍执行——外部手改或 set/unset 写盘都会改变 mtime 自动重载
+/// stat 每次仍执行——外部手改改变 mtime 自动重载，set/unset/fresh 走 invalidate 主动失效
 pub fn load_all() -> Map<String, Value> {
     let path = config_path();
     let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-    static CACHE: std::sync::LazyLock<std::sync::Mutex<ConfigCache>> =
-        std::sync::LazyLock::new(|| std::sync::Mutex::new((None, Map::new())));
+    let cache_static = &CONFIG_CACHE;
     {
-        let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let cache = cache_static.lock().unwrap_or_else(|e| e.into_inner());
         if cache.0 == mtime {
             return cache.1.clone();
         }
@@ -75,7 +86,7 @@ pub fn load_all() -> Map<String, Value> {
             }
         }
     };
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cache = CONFIG_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache.0 = mtime;
     cache.1 = loaded.clone();
     loaded
@@ -99,6 +110,8 @@ fn save(m: &Map<String, Value>) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
     }
+    // 写盘成功即主动失效缓存（TODO #22 附带修：mtime 同秒分辨率下曾读到旧缓存）
+    invalidate_cache();
     Ok(())
 }
 
@@ -427,6 +440,7 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("ncm-conf-{name}-{}", std::process::id()));
         std::env::set_var("XDG_CONFIG_HOME", &dir);
         let _ = std::fs::remove_file(config_path());
+        invalidate_cache();
     }
 
     #[test]
