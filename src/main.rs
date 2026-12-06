@@ -4881,10 +4881,6 @@ async fn guard_loop(
                     // #26：mpv shuffle 恒 no，随机由 ncm 侧洗牌——洗牌 srcs+queue
                     // 未播尾部（同一交换序列保持平行）后删 mpv 尾部按新序重建，
                     // 两边恢复同序（显示/续入/对账全部依赖该同序假设）
-                    if insert_unsupported {
-                        player::toast("mpv 不支持 insert-at，随机重排暂不可用");
-                        continue;
-                    }
                     let start = (pos as usize).saturating_add(1);
                     let tail: Vec<String> = {
                         let mut s = srcs.write().unwrap_or_else(|e| e.into_inner());
@@ -4903,18 +4899,22 @@ async fn guard_loop(
                         }
                         s[start..].iter().map(|x| x.loc().to_string()).collect()
                     };
-                    // 删 mpv 尾部（每次删 keep 位，连续等价于从前往后清空尾部）
+                    // 先 append 洗牌后的新尾——append 全 mpv 版本支持且 feed 续入
+                    // 已验证；insert-at 在 0.37 回 invalid parameter（产品 4560 注释），
+                    // 「先删后插」在老 mpv 上删了回不来，故先插后删：插入全失败时
+                    // 旧尾完好无损。ipc_send 不读响应、mpv 命令队列化，连发安全
+                    for url in &tail {
+                        let ins =
+                            serde_json::json!({"command": ["loadfile", url, "append"]}).to_string();
+                        let _ = player::ipc_send(&sock, &ins).await;
+                    }
+                    // 新尾已挂在旧尾之后：remove keep 连续删 old_tail 次删的全是旧项，
+                    // 删完即 [0..keep] + 新序（两边恢复同序）
                     let keep = (pos + 1).min(count);
                     for _ in keep..count {
                         let rm =
                             serde_json::json!({"command": ["playlist-remove", keep]}).to_string();
                         let _ = player::ipc_send(&sock, &rm).await;
-                    }
-                    // 按洗牌后的新序插回（ipc_send 不读响应、mpv 命令队列化，连发安全）
-                    for (k, url) in tail.iter().enumerate() {
-                        let ins = serde_json::json!({"command": ["loadfile", url, "insert-at", keep + k as u64]})
-                            .to_string();
-                        let _ = player::ipc_send(&sock, &ins).await;
                     }
                     log::info(
                         "nav",
