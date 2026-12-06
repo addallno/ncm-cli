@@ -2563,6 +2563,17 @@ async fn run(cli: Cli) -> Result<i32> {
             if songs.is_empty() {
                 bail!("没有可播放的曲目");
             }
+            // 随机模式入队洗牌（#26）：mpv shuffle 恒 no，入队序 = mpv 序保持同序；
+            // Tab 运行期切随机走 guard ShuffleTail（洗尾部+重建 mpv 尾部）
+            if matches!(
+                init_mode,
+                player::PlayMode::Shuffle | player::PlayMode::RandomLoop
+            ) && songs.len() > 1
+            {
+                for (i, j) in shuffle_swaps(songs.len()) {
+                    songs.swap(i, j);
+                }
+            }
             let tracks: Vec<Track> = songs.iter().map(Track::from_json).collect();
             let total = tracks.len();
 
@@ -3011,8 +3022,9 @@ async fn run(cli: Cli) -> Result<i32> {
                 >::new(
                 )));
                 // 键盘 < 的回退请求队列（key_reader 推目标位，guard 消费）
-                let nav: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<usize>>> =
-                    std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+                let nav: std::sync::Arc<
+                    std::sync::Mutex<std::collections::VecDeque<player::NavCmd>>,
+                > = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
                 // 键盘接管：raw 模式就绪才接管（非 TTY 场景按键本就到不了）
                 let key_reader = raw_guard.as_ref().map(|_| {
                     player::spawn_key_reader(
@@ -3271,7 +3283,7 @@ async fn run(cli: Cli) -> Result<i32> {
                         };
                         if guard_needed {
                             let nav: std::sync::Arc<
-                                std::sync::Mutex<std::collections::VecDeque<usize>>,
+                                std::sync::Mutex<std::collections::VecDeque<player::NavCmd>>,
                             > = std::sync::Arc::new(std::sync::Mutex::new(
                                 std::collections::VecDeque::new(),
                             ));
@@ -4523,7 +4535,7 @@ async fn guard_loop(
     dl_dir: PathBuf,
     quick: std::sync::Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     liked: player::SharedLiked,
-    nav: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<usize>>>,
+    nav: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<player::NavCmd>>>,
 ) {
     let wanted_flac = matches!(quality.as_str(), "lossless" | "hires");
     let mut req_id: u64 = 9000;
@@ -4858,11 +4870,59 @@ async fn guard_loop(
         // 键盘 < / > 的跳转请求：目标在双向保鲜窗口（前后各 5 首）内时链接
         // 必新鲜（60s 内刷过、10min 才过期）直接定位免等刷新；窗口外仍先
         // refresh 再跳，防旧直链过期时 mpv 沿失效项一路跳到队首回卷
-        let navs: Vec<usize> = {
+        let navs: Vec<player::NavCmd> = {
             let mut g = nav.lock().unwrap_or_else(|e| e.into_inner());
             g.drain(..).collect()
         };
-        for abs in navs {
+        for cmd in navs {
+            let abs = match cmd {
+                player::NavCmd::Goto(a) => a,
+                player::NavCmd::ShuffleTail => {
+                    // #26：mpv shuffle 恒 no，随机由 ncm 侧洗牌——洗牌 srcs+queue
+                    // 未播尾部（同一交换序列保持平行）后删 mpv 尾部按新序重建，
+                    // 两边恢复同序（显示/续入/对账全部依赖该同序假设）
+                    if insert_unsupported {
+                        player::toast("mpv 不支持 insert-at，随机重排暂不可用");
+                        continue;
+                    }
+                    let start = (pos as usize).saturating_add(1);
+                    let tail: Vec<String> = {
+                        let mut s = srcs.write().unwrap_or_else(|e| e.into_inner());
+                        let mut q = queue.write().unwrap_or_else(|e| e.into_inner());
+                        if start >= s.len() {
+                            continue; // 全部在播或空队列：无尾可洗
+                        }
+                        for (i, j) in shuffle_swaps(s.len() - start) {
+                            s.swap(start + i, start + j);
+                            // q 平行跟随（同一交换序列）；q 异常短于 s 时越界侧
+                            // 不换（正常 feed 两结构同步 push，恒等长）
+                            let (a, b) = (start + i, start + j);
+                            if a < q.len() && b < q.len() {
+                                q.swap(a, b);
+                            }
+                        }
+                        s[start..].iter().map(|x| x.loc().to_string()).collect()
+                    };
+                    // 删 mpv 尾部（每次删 keep 位，连续等价于从前往后清空尾部）
+                    let keep = (pos + 1).min(count);
+                    for _ in keep..count {
+                        let rm =
+                            serde_json::json!({"command": ["playlist-remove", keep]}).to_string();
+                        let _ = player::ipc_send(&sock, &rm).await;
+                    }
+                    // 按洗牌后的新序插回（ipc_send 不读响应、mpv 命令队列化，连发安全）
+                    for (k, url) in tail.iter().enumerate() {
+                        let ins = serde_json::json!({"command": ["loadfile", url, "insert-at", keep + k as u64]})
+                            .to_string();
+                        let _ = player::ipc_send(&sock, &ins).await;
+                    }
+                    log::info(
+                        "nav",
+                        &format!("ShuffleTail：尾部 {} 项已重排重建", tail.len()),
+                    );
+                    continue;
+                }
+            };
             let cur = pos as usize;
             let in_window = abs.abs_diff(cur) <= 5;
             log::info(
@@ -5206,6 +5266,59 @@ async fn guard_loop(
             count += 1;
             fed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+    }
+}
+
+/// Fisher-Yates 交换序列（时间种子 xorshift64*，无外部 rand 依赖）：返回交换对
+/// 列表——同一序列可对多个平行数组复用（ShuffleTail 的 srcs/queue 同步洗牌），
+/// 也可直接对切片逐对 swap（入队洗牌）（#26：随机一律 ncm 侧，mpv shuffle 恒 no）
+fn shuffle_swaps(len: usize) -> Vec<(usize, usize)> {
+    let mut seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9E37_79B9_7F4A_7C15)
+        | 1;
+    let mut swaps = Vec::with_capacity(len);
+    for i in (1..len).rev() {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        swaps.push((i, (seed as usize) % (i + 1)));
+    }
+    swaps
+}
+
+#[cfg(test)]
+mod shuffle_tests {
+    /// shuffle_swaps 必须是 0..len 的合法置换：每对交换合法且结果不丢不重
+    ///（丢/重项会破坏 srcs/ts/mpv 三方同序——#26 错位的结构前提）
+    #[test]
+    fn swaps_form_permutation() {
+        for len in [0usize, 1, 2, 7, 64] {
+            let mut idx: Vec<usize> = (0..len).collect();
+            for (i, j) in super::shuffle_swaps(len) {
+                assert!(i < len && j < len, "越界: {i},{j} len={len}");
+                idx.swap(i, j);
+            }
+            let mut sorted = idx.clone();
+            sorted.sort_unstable();
+            assert_eq!(sorted, (0..len).collect::<Vec<_>>(), "len={len} 非置换");
+        }
+    }
+
+    /// 同一种子生成的交换序列对平行数组产生一致的重排（srcs/queue 同步假设）
+    #[test]
+    fn same_swaps_reorder_parallel_arrays_identically() {
+        let a: Vec<u32> = (0..16).collect();
+        let mut b = a.clone();
+        let swaps = super::shuffle_swaps(a.len());
+        let mut a2 = a.clone();
+        for (i, j) in &swaps {
+            a2.swap(*i, *j);
+            b.swap(*i, *j);
+        }
+        assert_eq!(a2, b);
+        assert_ne!(a2, a, "16 元素洗牌应改变顺序（概率极低）");
     }
 }
 

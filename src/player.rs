@@ -81,6 +81,15 @@ pub static USER_QUIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 pub static NAV_NOTIFY: std::sync::LazyLock<tokio::sync::Notify> =
     std::sync::LazyLock::new(tokio::sync::Notify::new);
 
+/// 导航/队列操作指令（stdin 键盘 → guard 消费）：
+/// Goto = < > 跳转目标位；ShuffleTail = Tab 切随机模式后洗牌未播尾部并
+/// 重建 mpv 尾部（guard 是唯一结构写者，键盘线程只发信号）
+#[derive(Clone, Copy, Debug)]
+pub enum NavCmd {
+    Goto(usize),
+    ShuffleTail,
+}
+
 /// 播放模式（#25）：Tab 键循环 随机→心动→随机循环→列表循环→单曲循环→随机…
 /// mpv 侧 4 模式 = shuffle/loop-playlist/loop-file 三属性组合；心动模式属性按
 /// 随机序，数据源切换由 feed 层按本状态分流（intelligence 接口）
@@ -138,13 +147,18 @@ impl PlayMode {
     /// mpv 三属性（启动参数与运行期 set_property 共用；值 = mpv 认的字面量）
     /// 心动模式属性与随机一致（序随机），数据源差异在 feed 层
     pub fn props(self) -> [(&'static str, &'static str); 3] {
-        let (sh, lp, lf) = match self {
-            Self::Shuffle | Self::Heart => ("yes", "no", "no"),
-            Self::RandomLoop => ("yes", "inf", "no"),
-            Self::ListLoop => ("no", "inf", "no"),
-            Self::SingleLoop => ("no", "no", "inf"),
+        // shuffle 恒 no（#26 根因）：mpv shuffle 会重排它自己的 playlist 数组，
+        // ncm 的 ts[pos] 索引与 mpv 数组从此不同序 → 显示/续入/对账全面错位
+        //（0.4.6 实测：启动即重排，显示列表第一项实际播别的）。
+        // 随机一律 ncm 侧洗牌（入队 shuffle_by_time + Tab ShuffleTail 重建尾部），
+        // mpv 只承担循环语义；RandomLoop 与 ListLoop 的 mpv 属性相同，
+        // 区别在 ncm 侧是否洗牌
+        let (lp, lf) = match self {
+            Self::Shuffle | Self::Heart => ("no", "no"),
+            Self::RandomLoop | Self::ListLoop => ("inf", "no"),
+            Self::SingleLoop => ("no", "inf"),
         };
-        [("shuffle", sh), ("loop-playlist", lp), ("loop-file", lf)]
+        [("shuffle", "no"), ("loop-playlist", lp), ("loop-file", lf)]
     }
 }
 
@@ -227,7 +241,7 @@ pub fn spawn_key_reader(
     unlike_key: String,
     trash_key: String,
     queue: std::sync::Arc<std::sync::RwLock<Vec<(u64, String, u64)>>>,
-    nav: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<usize>>>,
+    nav: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<NavCmd>>>,
 ) -> tokio::task::JoinHandle<()> {
     use tokio::io::AsyncReadExt;
     tokio::spawn(async move {
@@ -282,6 +296,14 @@ pub fn spawn_key_reader(
                     let m = play_mode().next();
                     set_play_mode(m);
                     apply_play_mode(&sock, m, &mut req_id).await;
+                    // 切到随机模式：mpv shuffle 恒 no（#26），随机由 ncm 侧洗牌——
+                    // 通知 guard 洗牌 srcs+queue 未播尾部并重建 mpv 尾部（同序）
+                    if matches!(m, PlayMode::Shuffle | PlayMode::RandomLoop) {
+                        nav.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push_back(NavCmd::ShuffleTail);
+                        NAV_NOTIFY.notify_one();
+                    }
                     crate::log::info("key", &format!("Tab 模式 → {}", m.key()));
                     feedback(format!("模式 · {}", m.name()));
                 }
@@ -311,7 +333,7 @@ pub fn spawn_key_reader(
                         Some(p) if p > 0 => {
                             nav.lock()
                                 .unwrap_or_else(|e| e.into_inner())
-                                .push_back((p - 1) as usize);
+                                .push_back(NavCmd::Goto((p - 1) as usize));
                             NAV_NOTIFY.notify_one();
                             crate::log::info("key", &format!("◀ 回退 {p}→{}", p - 1));
                             feedback_hold("◀ 回退"); // hold：歌切过去才淡出（m0133）
@@ -336,7 +358,7 @@ pub fn spawn_key_reader(
                         Some(p) if p >= 0 && p + 1 < qlen => {
                             nav.lock()
                                 .unwrap_or_else(|e| e.into_inner())
-                                .push_back((p + 1) as usize);
+                                .push_back(NavCmd::Goto((p + 1) as usize));
                             NAV_NOTIFY.notify_one();
                             crate::log::info("key", &format!("▶ 下一曲 {p}→{}", p + 1));
                             feedback_hold("▶ 下一曲"); // hold：歌切过去才淡出（m0133）
