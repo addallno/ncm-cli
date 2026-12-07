@@ -189,7 +189,7 @@ enum Commands {
         #[arg(help_heading = "队列", short = 'n', long, default_value_t = 0)]
         limit: u32,
         /// 初始播放模式 shuffle|heart|random-loop|list-loop|single-loop（默认 shuffle，播放中 Tab 循环切换）
-        #[arg(help_heading = "队列", short = 'T', long = "mode", value_name = "MODE", value_parser = ["shuffle", "heart", "random-loop", "list-loop", "single-loop"])]
+        #[arg(help_heading = "队列", short = 'T', long = "mode", value_name = "MODE", value_parser = ["sequential", "list-loop", "single-loop", "shuffle", "random-loop", "heart"])]
         mode: Option<String>,
         /// 指定播放器程序，探测 NCM_PLAYER、mpv、ffplay
         #[arg(help_heading = "播放器", long, value_name = "CMD")]
@@ -2402,7 +2402,7 @@ async fn run(cli: Cli) -> Result<i32> {
             }
             let quality = quality.unwrap_or_else(config::default_quality);
             let _ = quality_br(&quality)?;
-            // 初始播放模式（#25）：-T > config play.mode > 默认 shuffle；
+            // 初始播放模式（#25/#27 拍板）：-T > config play.mode > 默认顺序播放；
             // set_play_mode 供 feed/Tab 读，mpv 启动参数在 args 构造处下发
             let init_mode = mode
                 .as_deref()
@@ -2413,7 +2413,7 @@ async fn run(cli: Cli) -> Result<i32> {
                         .flatten()
                         .and_then(|v| player::PlayMode::parse(&v))
                 })
-                .unwrap_or(player::PlayMode::Shuffle);
+                .unwrap_or(player::PlayMode::Sequential);
             player::set_play_mode(init_mode);
             // 下载目录：-o > config download-dir > 当前目录（--save 与快捷下载共用）
             let out_dir = output
@@ -4987,13 +4987,24 @@ async fn guard_loop(
             let cur = pos as usize;
             let lo = cur.saturating_sub(5);
             let hi = (cur + 6).min(count as usize); // [cur-5, cur+5]，上界含 cur+5
+                                                    // 回卷预热（#31）：循环模式播到尾部时 mpv 将自动回卷到头部（不经
+                                                    // ncm）——头部直链若已过期（~10min），回卷瞬间 403 逐项跳过直至
+                                                    // mpv 整表 broken 退出、ncm 跟退。提前把头部 [0,6) 刷鲜：最后一首
+                                                    // 时长 3-4min > 60s 刷新周期，来得及在回卷前完成
+            let near_end = matches!(
+                player::play_mode(),
+                player::PlayMode::ListLoop | player::PlayMode::RandomLoop
+            ) && cur + 6 >= count as usize;
             let snapshot: Vec<(u64, usize, PlaySrc)> = {
                 let q = queue.read().unwrap_or_else(|e| e.into_inner());
                 let s = srcs.read().unwrap_or_else(|e| e.into_inner());
                 q.iter()
                     .zip(s.iter())
                     .enumerate()
-                    .filter(|(i, _)| *i >= lo && *i < hi && *i != cur)
+                    .filter(|(i, _)| {
+                        let i = *i;
+                        (i >= lo && i < hi || (near_end && i < 6)) && i != cur
+                    })
                     .map(|(i, ((id, _, _), sc))| (*id, i, sc.clone()))
                     .collect()
             };
