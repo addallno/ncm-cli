@@ -269,8 +269,8 @@ pub fn all_keys() -> &'static [(&'static str, &'static str, &'static str)] {
         ("play.show-liked", "true", "显示已喜欢标记 true|false"),
         (
             "play.mode",
-            "shuffle",
-            "初始播放模式 shuffle|heart|random-loop|list-loop|single-loop（播放中 Tab 切换）",
+            "sequential",
+            "初始播放模式 sequential|list-loop|single-loop|shuffle|random-loop|heart（默认顺序，播放中 Tab 循环切换）",
         ),
         ("play.show-comments", "false", "显示评论 true|false"),
         (

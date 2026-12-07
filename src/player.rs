@@ -90,72 +90,78 @@ pub enum NavCmd {
     ShuffleTail,
 }
 
-/// 播放模式（#25）：Tab 键循环 随机→心动→随机循环→列表循环→单曲循环→随机…
-/// mpv 侧 4 模式 = shuffle/loop-playlist/loop-file 三属性组合；心动模式属性按
-/// 随机序，数据源切换由 feed 层按本状态分流（intelligence 接口）
+/// 播放模式（#25/#27，用户拍板）：Tab 键循环 顺序→列表循环→单曲循环→随机→
+/// 随机循环→心动→顺序…；**默认顺序播放**（人打开播放器的预期是按列表顺序放）。
+/// mpv 侧只承担循环语义（loop-playlist/loop-file），随机一律 ncm 侧洗牌
+///（#26 根因：mpv shuffle 会重排它自己的 playlist 数组致索引错位）；
+/// 心动模式数据源由 feed 层按本状态分流（intelligence 接口）
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PlayMode {
-    Shuffle,
-    Heart,
-    RandomLoop,
+    Sequential,
     ListLoop,
     SingleLoop,
+    Shuffle,
+    RandomLoop,
+    Heart,
 }
 
 impl PlayMode {
-    /// 循环顺序：shuffle → heart → random-loop → list-loop → single-loop → shuffle
+    /// 循环顺序（#27 拍板）：顺序 → 列表循环 → 单曲循环 → 随机 → 随机循环 → 心动 → 顺序
     pub fn next(self) -> Self {
         match self {
-            Self::Shuffle => Self::Heart,
-            Self::Heart => Self::RandomLoop,
-            Self::RandomLoop => Self::ListLoop,
+            Self::Sequential => Self::ListLoop,
             Self::ListLoop => Self::SingleLoop,
             Self::SingleLoop => Self::Shuffle,
+            Self::Shuffle => Self::RandomLoop,
+            Self::RandomLoop => Self::Heart,
+            Self::Heart => Self::Sequential,
         }
     }
     /// toast/日志显示名
     pub fn name(self) -> &'static str {
         match self {
-            Self::Shuffle => "随机播放",
-            Self::Heart => "心动模式",
-            Self::RandomLoop => "随机循环",
+            Self::Sequential => "顺序播放",
             Self::ListLoop => "列表循环",
             Self::SingleLoop => "单曲循环",
+            Self::Shuffle => "随机播放",
+            Self::RandomLoop => "随机循环",
+            Self::Heart => "心动模式",
         }
     }
     /// config/-T 使用的键值（kebab-case，与 help 文案一致）
     pub fn key(self) -> &'static str {
         match self {
-            Self::Shuffle => "shuffle",
-            Self::Heart => "heart",
-            Self::RandomLoop => "random-loop",
+            Self::Sequential => "sequential",
             Self::ListLoop => "list-loop",
             Self::SingleLoop => "single-loop",
+            Self::Shuffle => "shuffle",
+            Self::RandomLoop => "random-loop",
+            Self::Heart => "heart",
         }
     }
     /// 解析 config/-T 值；未知返回 None（调用方回退默认）
     pub fn parse(s: &str) -> Option<Self> {
         match s {
-            "shuffle" => Some(Self::Shuffle),
-            "heart" => Some(Self::Heart),
-            "random-loop" => Some(Self::RandomLoop),
+            "sequential" => Some(Self::Sequential),
             "list-loop" => Some(Self::ListLoop),
             "single-loop" => Some(Self::SingleLoop),
+            "shuffle" => Some(Self::Shuffle),
+            "random-loop" => Some(Self::RandomLoop),
+            "heart" => Some(Self::Heart),
             _ => None,
         }
     }
     /// mpv 三属性（启动参数与运行期 set_property 共用；值 = mpv 认的字面量）
-    /// 心动模式属性与随机一致（序随机），数据源差异在 feed 层
     pub fn props(self) -> [(&'static str, &'static str); 3] {
         // shuffle 恒 no（#26 根因）：mpv shuffle 会重排它自己的 playlist 数组，
         // ncm 的 ts[pos] 索引与 mpv 数组从此不同序 → 显示/续入/对账全面错位
         //（0.4.6 实测：启动即重排，显示列表第一项实际播别的）。
-        // 随机一律 ncm 侧洗牌（入队 shuffle_by_time + Tab ShuffleTail 重建尾部），
+        // 随机一律 ncm 侧洗牌（入队 shuffle + Tab ShuffleTail 重建尾部），
         // mpv 只承担循环语义；RandomLoop 与 ListLoop 的 mpv 属性相同，
         // 区别在 ncm 侧是否洗牌
         let (lp, lf) = match self {
-            Self::Shuffle | Self::Heart => ("no", "no"),
-            Self::RandomLoop | Self::ListLoop => ("inf", "no"),
+            Self::Sequential | Self::Shuffle | Self::Heart => ("no", "no"),
+            Self::ListLoop | Self::RandomLoop => ("inf", "no"),
             Self::SingleLoop => ("no", "inf"),
         };
         [("shuffle", "no"), ("loop-playlist", lp), ("loop-file", lf)]
@@ -164,9 +170,9 @@ impl PlayMode {
 
 /// 当前播放模式：Tab（overlay stdin 线程）写、feed/guard 读、启动初始化写
 pub static PLAY_MODE: std::sync::LazyLock<std::sync::RwLock<PlayMode>> =
-    std::sync::LazyLock::new(|| std::sync::RwLock::new(PlayMode::Shuffle));
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(PlayMode::Sequential));
 
-/// 读当前播放模式（锁中毒回退 Shuffle）
+/// 读当前播放模式（锁中毒回退顺序播放）
 pub fn play_mode() -> PlayMode {
     *PLAY_MODE.read().unwrap_or_else(|e| e.into_inner())
 }
