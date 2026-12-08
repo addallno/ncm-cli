@@ -5099,6 +5099,134 @@ async fn guard_loop(
                 }
             }
         }
+        // 预追到前方余量 ≥8 首（#29：前移到 pos+3 守门之前——原先 pos<3 时
+        // 连 8 首余量都不续，mpv 只剩 3 首缓冲，取址稍慢/失败即播完整表退出；
+        // while 自带 pos+8 门槛不会全量预取，403 雪崩风险不变）
+        // 预追到前方余量 ≥8 首；取址失败的曲回插队尾轮转（#29 第二层根因：
+        // 原先失败即丢曲——36 首几轮内烧光，整表只剩头部；且连续失败 2 首
+        // 就 break 出本轮，等下轮 guard 再续，避免网络整体故障时单轮阻塞过久）
+        let mut feed_miss: u32 = 0;
+        while pos + 8 > count {
+            let Some(item) = pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front()
+            else {
+                break;
+            };
+            let t = &item.track;
+            // 歌词与取址并发（join!）：原先串行=每首多等一次完整网络往返；
+            // 各自超时兜底——取址 30s、歌词 4s（防服务端挂起把 guard 无限冻住，A P2-5）
+            // 取址 6s→30s（#29）：单首 fetch_row 是 lossless→官方→VIP→mirror→
+            // 第三方串行多级链路，6s 必超时（实测每 6.002s 灭一条），而启动侧
+            // fetch_urls 无外层超时所以 6 首能成——预算必须 ≥ 单首完整链路耗时
+            let lyric_fut = ncm.lyric(t.id);
+            let (loc, out_src, lyric_res) = match &item.src {
+                PlaySrc::File(_) => (
+                    item.src.loc(),
+                    item.src.clone(),
+                    tokio::time::timeout(std::time::Duration::from_secs(4), lyric_fut).await,
+                ),
+                PlaySrc::Url(_) => {
+                    let (fetched, lyric) = tokio::join!(
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(30),
+                            fetch_row(
+                                &ncm,
+                                vip_ncm.as_ref(),
+                                t.id,
+                                &quality,
+                                true,
+                                wanted_flac,
+                                true,
+                            ),
+                        ),
+                        tokio::time::timeout(std::time::Duration::from_secs(4), lyric_fut),
+                    );
+                    let (row, _source, reason, _kind) =
+                        fetched.unwrap_or((None, String::new(), "取址超时".to_string(), ""));
+                    let url = row
+                        .as_ref()
+                        .and_then(|r| r["url"].as_str())
+                        .filter(|u| !u.is_empty())
+                        .map(String::from);
+                    let Some(url) = url else {
+                        // 失败带原因（#29：原先只写「续取失败」无从定位是超时/无地址/
+                        // 版权）；提示入滚动历史先清 overlay 双行防插行打乱光标；
+                        // 同时落日志——ui::skip 不进 run.log，远端排查全靠这条
+                        let why = if reason.is_empty() {
+                            "无播放地址".to_string()
+                        } else {
+                            reason
+                        };
+                        if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+                            player::clear_overlay_rows();
+                        }
+                        ui::skip(&format!("{} · 续取失败（{why}）", item.label));
+                        log::warn(
+                            "feed",
+                            &format!("续取失败 id={} {}：{why}", t.id, item.label),
+                        );
+                        // 曲回插队尾轮转（#29 第二层：原先 pop 后 continue 即
+                        // 永久丢曲——失败一条少一条，36 首几轮烧光）；连续失败
+                        // 2 首说明网络/服务整体异常，break 出本轮等下轮再续
+                        pending
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push_back(item);
+                        feed_miss += 1;
+                        if feed_miss >= 2 {
+                            break;
+                        }
+                        continue;
+                    };
+                    (url.clone(), PlaySrc::Url(url), lyric)
+                }
+            };
+            // 歌词（超时/失败留空，底行 label 占位照常）
+            let lines = lyric_res
+                .ok()
+                .and_then(|r| r.ok())
+                .map(|v| lrc::timeline_from_lyric(&v))
+                .unwrap_or_default();
+            // 先 append 到 mpv，确认命令送达再写 tracks，保持索引对齐
+            let cmd = serde_json::json!({"command": ["loadfile", loc, "append"]}).to_string();
+            if player::ipc_send(&sock, &cmd).await.is_err() {
+                // 瞬时写失败不丢曲也不退出 guard（对账/续喂/快捷键全依赖本循环存活）：
+                // item 回插队首下轮重试；mpv 真死由外层 pos/count 连续 3 次失败判定退出
+                pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_front(item);
+                continue;
+            }
+            if let Some(ts) = &tracks {
+                ts.write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(player::LyricTrack {
+                        label: format!("{} - {}", t.title, t.artists),
+                        lines,
+                        id: t.id,
+                        like_count: t.like_count,
+                        red_fetched: false,
+                        comment_count: None,
+                        cmt_fetched: false,
+                    });
+            }
+            queue.write().unwrap_or_else(|e| e.into_inner()).push((
+                t.id,
+                format!("{} - {}", t.title, t.artists),
+                t.like_count.unwrap_or(0),
+            ));
+            // srcs 与 queue/mpv 播放列表同步追加（暂停刷新与重试续播按此对齐）
+            srcs.write()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(out_src);
+            count += 1;
+            fed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            feed_miss = 0; // 取到曲即恢复，连续失败计数清零
+        }
+
         if pos + 3 < count {
             continue; // 距队尾还早
         }
@@ -5181,101 +5309,6 @@ async fn guard_loop(
             } else {
                 dup_streak = 0;
             }
-        }
-        // 预追到前方余量 ≥8 首；取址失败的曲跳过换下一首
-        while pos + 8 > count {
-            let Some(item) = pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .pop_front()
-            else {
-                break;
-            };
-            let t = &item.track;
-            // 歌词与取址并发（join!）：原先串行=每首多等一次完整网络往返；
-            // 各自超时兜底——取址 6s、歌词 4s（防服务端挂起把 guard 无限冻住，A P2-5）
-            let lyric_fut = ncm.lyric(t.id);
-            let (loc, out_src, lyric_res) = match &item.src {
-                PlaySrc::File(_) => (
-                    item.src.loc(),
-                    item.src.clone(),
-                    tokio::time::timeout(std::time::Duration::from_secs(4), lyric_fut).await,
-                ),
-                PlaySrc::Url(_) => {
-                    let (fetched, lyric) = tokio::join!(
-                        tokio::time::timeout(
-                            std::time::Duration::from_secs(6),
-                            fetch_row(
-                                &ncm,
-                                vip_ncm.as_ref(),
-                                t.id,
-                                &quality,
-                                true,
-                                wanted_flac,
-                                true,
-                            ),
-                        ),
-                        tokio::time::timeout(std::time::Duration::from_secs(4), lyric_fut),
-                    );
-                    let (row, _source, _reason, _kind) =
-                        fetched.unwrap_or((None, String::new(), String::new(), "取址超时"));
-                    let url = row
-                        .as_ref()
-                        .and_then(|r| r["url"].as_str())
-                        .filter(|u| !u.is_empty())
-                        .map(String::from);
-                    let Some(url) = url else {
-                        // 续取失败提示入滚动历史：先清 overlay 双行，避免插行打乱光标状态
-                        if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
-                            player::clear_overlay_rows();
-                        }
-                        ui::skip(&format!("{} · 续取失败", item.label));
-                        continue;
-                    };
-                    (url.clone(), PlaySrc::Url(url), lyric)
-                }
-            };
-            // 歌词（超时/失败留空，底行 label 占位照常）
-            let lines = lyric_res
-                .ok()
-                .and_then(|r| r.ok())
-                .map(|v| lrc::timeline_from_lyric(&v))
-                .unwrap_or_default();
-            // 先 append 到 mpv，确认命令送达再写 tracks，保持索引对齐
-            let cmd = serde_json::json!({"command": ["loadfile", loc, "append"]}).to_string();
-            if player::ipc_send(&sock, &cmd).await.is_err() {
-                // 瞬时写失败不丢曲也不退出 guard（对账/续喂/快捷键全依赖本循环存活）：
-                // item 回插队首下轮重试；mpv 真死由外层 pos/count 连续 3 次失败判定退出
-                pending
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push_front(item);
-                continue;
-            }
-            if let Some(ts) = &tracks {
-                ts.write()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(player::LyricTrack {
-                        label: format!("{} - {}", t.title, t.artists),
-                        lines,
-                        id: t.id,
-                        like_count: t.like_count,
-                        red_fetched: false,
-                        comment_count: None,
-                        cmt_fetched: false,
-                    });
-            }
-            queue.write().unwrap_or_else(|e| e.into_inner()).push((
-                t.id,
-                format!("{} - {}", t.title, t.artists),
-                t.like_count.unwrap_or(0),
-            ));
-            // srcs 与 queue/mpv 播放列表同步追加（暂停刷新与重试续播按此对齐）
-            srcs.write()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(out_src);
-            count += 1;
-            fed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 }
