@@ -86,7 +86,7 @@ pub static NAV_NOTIFY: std::sync::LazyLock<tokio::sync::Notify> =
 /// 重建 mpv 尾部（guard 是唯一结构写者，键盘线程只发信号）
 #[derive(Clone, Copy, Debug)]
 pub enum NavCmd {
-    Goto(usize),
+    /// 洗牌尾部重建（S/Tab 切随机生效时；< > 直跳已挪按键线程，m1191）
     ShuffleTail,
 }
 
@@ -423,21 +423,27 @@ pub fn spawn_key_reader(
                     feedback(if nv { "▷ 已暂停" } else { "▶ 播放中" });
                 }
                 b'<' => {
-                    // 回退键不直接转发：旧曲直链 ~10min 过期，mpv 沿失效项
-                    // 一路向上跳过直到回卷全单；改为把目标位交给 guard，
-                    // 刷新链接后 playlist-play-index 精确定位
+                    // 回退键不直接转发 mpv keypress（mpv 沿失效项一路向上跳过
+                    // 直到回卷全单）；目标=当前-1 恒在双向保鲜窗口内（免刷新，
+                    // 与 guard Goto 窗口内路径等价）——按键线程直跳（m1191）：
+                    // guard 单轮保鲜/续喂可达数十秒，经 nav 队列切曲等不起
                     req_id += 1;
                     let pos = ipc_get(&sock, "playlist-pos", req_id)
                         .await
                         .and_then(|v| v.as_i64());
                     match pos {
                         Some(p) if p > 0 => {
-                            nav.lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .push_back(NavCmd::Goto((p - 1) as usize));
-                            NAV_NOTIFY.notify_one();
                             crate::log::info("key", &format!("◀ 回退 {p}→{}", p - 1));
                             feedback_hold("◀ 回退"); // hold：歌切过去才淡出（m0133）
+                            let cmd =
+                                serde_json::json!({ "command": ["playlist-play-index", p - 1] })
+                                    .to_string();
+                            if ipc_send(&sock, &cmd).await.is_ok() {
+                                // 指令送达即淡出（与 guard Goto 成功路径同语义）
+                                feedback_clear_hold();
+                            }
+                            // 发送失败不回退 mpv：guard 下轮读到未变 pos 自然继续，
+                            // 罕见的目标漂移由对账校准
                         }
                         // 队首/位置未知：交回 mpv 默认行为
                         _ => {
@@ -448,8 +454,10 @@ pub fn spawn_key_reader(
                 }
                 b'>' => {
                     // 下一首同样接管（与 < 对称）：直接转发会让 mpv playlist-next
-                    // 播未保鲜的过期直链（403 失败致队列错乱）；目标位交 guard，
-                    // 双向保鲜窗口内免刷新直跳，窗口外先刷新再定位
+                    // 播未保鲜的过期直链（403 失败致队列错乱）——目标=当前+1 恒在
+                    // 双向保鲜窗口内（免刷新，与 guard Goto 窗口内路径等价），
+                    // 按键线程直跳（m1191）：guard 单轮保鲜/续喂可达数十秒，
+                    // 经 nav 队列切曲等不起
                     req_id += 1;
                     let pos = ipc_get(&sock, "playlist-pos", req_id)
                         .await
@@ -457,12 +465,17 @@ pub fn spawn_key_reader(
                     let qlen = queue.read().unwrap_or_else(|e| e.into_inner()).len() as i64;
                     match pos {
                         Some(p) if p >= 0 && p + 1 < qlen => {
-                            nav.lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .push_back(NavCmd::Goto((p + 1) as usize));
-                            NAV_NOTIFY.notify_one();
                             crate::log::info("key", &format!("▶ 下一曲 {p}→{}", p + 1));
                             feedback_hold("▶ 下一曲"); // hold：歌切过去才淡出（m0133）
+                            let cmd =
+                                serde_json::json!({ "command": ["playlist-play-index", p + 1] })
+                                    .to_string();
+                            if ipc_send(&sock, &cmd).await.is_ok() {
+                                // 指令送达即淡出（与 guard Goto 成功路径同语义）
+                                feedback_clear_hold();
+                            }
+                            // 发送失败不回退 mpv：guard 下轮读到未变 pos 自然继续，
+                            // 罕见的目标漂移由对账校准
                         }
                         // 队尾/位置未知：交回 mpv 默认行为（不回卷）
                         _ => {

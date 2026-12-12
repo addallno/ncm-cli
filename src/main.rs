@@ -4622,6 +4622,71 @@ async fn guard_loop(
             // 歌真正切过去：切曲反馈（◀ 回退/▶ 下一曲）此刻淡出（m0133）
             player::feedback_clear_hold();
         }
+        // 导航轮标记：消费到跳转/洗牌请求时置位——本轮跳过对账/保鲜等重活，
+        // 自唤醒下轮拿新鲜 pos（navs 前移到对账之前是切曲延迟的主修，m1191）
+        let mut navigated = false;
+        // 洗牌请求消费（< > 直跳已挪按键线程，m1191——Goto 变体随之删除；
+        // navs 前移到对账/保鲜之前，洗牌轮同样跳过重活立即自唤醒）
+        let navs: Vec<player::NavCmd> = {
+            let mut g = nav.lock().unwrap_or_else(|e| e.into_inner());
+            g.drain(..).collect()
+        };
+        for cmd in navs {
+            match cmd {
+                player::NavCmd::ShuffleTail => {
+                    // #26：mpv shuffle 恒 no，随机由 ncm 侧洗牌——洗牌 srcs+queue
+                    // 未播尾部（同一交换序列保持平行）后删 mpv 尾部按新序重建，
+                    // 两边恢复同序（显示/续入/对账全部依赖该同序假设）
+                    let start = (pos as usize).saturating_add(1);
+                    let tail: Vec<String> = {
+                        let mut s = srcs.write().unwrap_or_else(|e| e.into_inner());
+                        let mut q = queue.write().unwrap_or_else(|e| e.into_inner());
+                        if start >= s.len() {
+                            continue; // 全部在播或空队列：无尾可洗
+                        }
+                        for (i, j) in shuffle_swaps(s.len() - start) {
+                            s.swap(start + i, start + j);
+                            // q 平行跟随（同一交换序列）；q 异常短于 s 时越界侧
+                            // 不换（正常 feed 两结构同步 push，恒等长）
+                            let (a, b) = (start + i, start + j);
+                            if a < q.len() && b < q.len() {
+                                q.swap(a, b);
+                            }
+                        }
+                        s[start..].iter().map(|x| x.loc().to_string()).collect()
+                    };
+                    // 先 append 洗牌后的新尾——append 全 mpv 版本支持且 feed 续入
+                    // 已验证；insert-at 在 0.37 回 invalid parameter（产品 4560 注释），
+                    // 「先删后插」在老 mpv 上删了回不来，故先插后删：插入全失败时
+                    // 旧尾完好无损。ipc_send 不读响应、mpv 命令队列化，连发安全
+                    for url in &tail {
+                        let ins =
+                            serde_json::json!({"command": ["loadfile", url, "append"]}).to_string();
+                        let _ = player::ipc_send(&sock, &ins).await;
+                    }
+                    // 新尾已挂在旧尾之后：remove keep 连续删 old_tail 次删的全是旧项，
+                    // 删完即 [0..keep] + 新序（两边恢复同序）
+                    let keep = (pos + 1).min(count);
+                    for _ in keep..count {
+                        let rm =
+                            serde_json::json!({"command": ["playlist-remove", keep]}).to_string();
+                        let _ = player::ipc_send(&sock, &rm).await;
+                    }
+                    log::info(
+                        "nav",
+                        &format!("ShuffleTail：尾部 {} 项已重排重建", tail.len()),
+                    );
+                    navigated = true;
+                    continue;
+                }
+            }
+        }
+        if navigated {
+            // 导航已完成：立即自唤醒下轮读新鲜 pos（对账/保鲜等下轮再跑），
+            // 歌名行/窗口判断不再等 2s 周期或本轮剩余重活
+            player::NAV_NOTIFY.notify_one();
+            continue;
+        }
         let srcs_len = srcs.read().unwrap_or_else(|e| e.into_inner()).len() as u64;
         // 对账 v2：count 守门——guard 是唯一结构写者（insert/remove/add 必然改 count，
         // 纯换序不会自发产生），count == srcs_len 即结构对齐，跳过全量拉取
@@ -4868,114 +4933,6 @@ async fn guard_loop(
         }
         // 暂停中：周期性（≥60s）重取已入队的在线 URL 并经 IPC 替换——网易直链
         // ~10min 过期，暂停超时恢复播放会 403；本地文件与当前曲（已在解码器）不动
-        // 键盘 < / > 的跳转请求：目标在双向保鲜窗口（前后各 5 首）内时链接
-        // 必新鲜（60s 内刷过、10min 才过期）直接定位免等刷新；窗口外仍先
-        // refresh 再跳，防旧直链过期时 mpv 沿失效项一路跳到队首回卷
-        let navs: Vec<player::NavCmd> = {
-            let mut g = nav.lock().unwrap_or_else(|e| e.into_inner());
-            g.drain(..).collect()
-        };
-        for cmd in navs {
-            let abs = match cmd {
-                player::NavCmd::Goto(a) => a,
-                player::NavCmd::ShuffleTail => {
-                    // #26：mpv shuffle 恒 no，随机由 ncm 侧洗牌——洗牌 srcs+queue
-                    // 未播尾部（同一交换序列保持平行）后删 mpv 尾部按新序重建，
-                    // 两边恢复同序（显示/续入/对账全部依赖该同序假设）
-                    let start = (pos as usize).saturating_add(1);
-                    let tail: Vec<String> = {
-                        let mut s = srcs.write().unwrap_or_else(|e| e.into_inner());
-                        let mut q = queue.write().unwrap_or_else(|e| e.into_inner());
-                        if start >= s.len() {
-                            continue; // 全部在播或空队列：无尾可洗
-                        }
-                        for (i, j) in shuffle_swaps(s.len() - start) {
-                            s.swap(start + i, start + j);
-                            // q 平行跟随（同一交换序列）；q 异常短于 s 时越界侧
-                            // 不换（正常 feed 两结构同步 push，恒等长）
-                            let (a, b) = (start + i, start + j);
-                            if a < q.len() && b < q.len() {
-                                q.swap(a, b);
-                            }
-                        }
-                        s[start..].iter().map(|x| x.loc().to_string()).collect()
-                    };
-                    // 先 append 洗牌后的新尾——append 全 mpv 版本支持且 feed 续入
-                    // 已验证；insert-at 在 0.37 回 invalid parameter（产品 4560 注释），
-                    // 「先删后插」在老 mpv 上删了回不来，故先插后删：插入全失败时
-                    // 旧尾完好无损。ipc_send 不读响应、mpv 命令队列化，连发安全
-                    for url in &tail {
-                        let ins =
-                            serde_json::json!({"command": ["loadfile", url, "append"]}).to_string();
-                        let _ = player::ipc_send(&sock, &ins).await;
-                    }
-                    // 新尾已挂在旧尾之后：remove keep 连续删 old_tail 次删的全是旧项，
-                    // 删完即 [0..keep] + 新序（两边恢复同序）
-                    let keep = (pos + 1).min(count);
-                    for _ in keep..count {
-                        let rm =
-                            serde_json::json!({"command": ["playlist-remove", keep]}).to_string();
-                        let _ = player::ipc_send(&sock, &rm).await;
-                    }
-                    log::info(
-                        "nav",
-                        &format!("ShuffleTail：尾部 {} 项已重排重建", tail.len()),
-                    );
-                    continue;
-                }
-            };
-            let cur = pos as usize;
-            let in_window = abs.abs_diff(cur) <= 5;
-            log::info(
-                "nav",
-                &format!("goto {abs}（当前 {cur}，窗口内 {in_window}）"),
-            );
-            let (id, old) = {
-                let q = queue.read().unwrap_or_else(|e| e.into_inner());
-                let s = srcs.read().unwrap_or_else(|e| e.into_inner());
-                match q.get(abs).zip(s.get(abs)) {
-                    Some(((id, _, _), sc)) => (*id, sc.clone()),
-                    None => continue,
-                }
-            };
-            if !desynced && !in_window {
-                match refresh_entry(
-                    &sock,
-                    &ncm,
-                    vip_ncm.as_ref(),
-                    &quality,
-                    wanted_flac,
-                    &srcs,
-                    &mut req_id,
-                    id,
-                    abs,
-                    &old,
-                    count,
-                    &mut url_fetched,
-                )
-                .await
-                {
-                    RefreshResult::Unsupported => {
-                        refresh_supported = false;
-                        player::toast("mpv不支持insert-at，链接保鲜停用");
-                    }
-                    RefreshResult::Desync => {
-                        desynced = true;
-                        player::toast("队列不同步（索引漂移），暂停换链");
-                    }
-                    _ => {}
-                }
-            }
-            // 换新失败也照常定位：旧链接未必已到过期时刻，能放就放
-            let cmd = serde_json::json!({"command": ["playlist-play-index", abs]}).to_string();
-            if player::ipc_send(&sock, &cmd).await.is_err() {
-                log::warn("nav", &format!("playlist-play-index {abs} 发送失败"));
-            } else {
-                // 切换指令已送达、mpv 立即切曲：切曲反馈（◀ 回退/▶ 下一曲）此刻淡出
-                //（m0133——不等下轮 2s 轮询；pos 变化处的同名调用作兜底）
-                player::feedback_clear_hold();
-            }
-        }
         // 双向保鲜：播放中每 60s 刷当前曲前/后各 5 首的直链（跳过当前曲——
         // 已在解码器不动），< / > 在窗口内随时可跳且链接必新鲜（60s 刷过、
         // 10min 才过期），免去跳转时同步等刷新的延迟
