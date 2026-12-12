@@ -90,103 +90,173 @@ pub enum NavCmd {
     ShuffleTail,
 }
 
-/// 播放模式（#25/#27，用户拍板）：Tab 键循环 顺序→列表循环→单曲循环→随机→
-/// 随机循环→心动→顺序…；**默认顺序播放**（人打开播放器的预期是按列表顺序放）。
-/// mpv 侧只承担循环语义（loop-playlist/loop-file），随机一律 ncm 侧洗牌
-///（#26 根因：mpv shuffle 会重排它自己的 playlist 数组致索引错位）；
-/// 心动模式数据源由 feed 层按本状态分流（intelligence 接口）
+/// 播放模式循环轴（m1187-m1190 拍板：两轴拆分，heart 归入 cycle 第 4 态——
+/// 心动是内容源（intelligence 换歌流），原先混在随机/循环的六模式单序列里是
+/// 冲突根源）：Tab 键循环 顺序→列表循环→单曲循环→心动→顺序…；**默认顺序播放**
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum PlayMode {
+pub enum Cycle {
     Sequential,
     ListLoop,
     SingleLoop,
-    Shuffle,
-    RandomLoop,
     Heart,
 }
 
-impl PlayMode {
-    /// 循环顺序（#27 拍板）：顺序 → 列表循环 → 单曲循环 → 随机 → 随机循环 → 心动 → 顺序
+impl Cycle {
+    /// Tab 循环顺序（拍板）：顺序 → 列表循环 → 单曲循环 → 心动 → 顺序
     pub fn next(self) -> Self {
         match self {
             Self::Sequential => Self::ListLoop,
             Self::ListLoop => Self::SingleLoop,
-            Self::SingleLoop => Self::Shuffle,
-            Self::Shuffle => Self::RandomLoop,
-            Self::RandomLoop => Self::Heart,
+            Self::SingleLoop => Self::Heart,
             Self::Heart => Self::Sequential,
         }
     }
-    /// toast/日志显示名
+    /// toast/日志显示名（cycle 单独名）
+    #[allow(dead_code)] // PlayState::name 组合显示覆盖日常；保留供单测与日志按轴打印
     pub fn name(self) -> &'static str {
         match self {
             Self::Sequential => "顺序播放",
             Self::ListLoop => "列表循环",
             Self::SingleLoop => "单曲循环",
-            Self::Shuffle => "随机播放",
-            Self::RandomLoop => "随机循环",
             Self::Heart => "心动模式",
         }
     }
-    /// config/-T 使用的键值（kebab-case，与 help 文案一致）
+    /// config/-T 第一段键值（kebab-case，与 help 文案一致）
     pub fn key(self) -> &'static str {
         match self {
             Self::Sequential => "sequential",
             Self::ListLoop => "list-loop",
             Self::SingleLoop => "single-loop",
-            Self::Shuffle => "shuffle",
-            Self::RandomLoop => "random-loop",
             Self::Heart => "heart",
         }
     }
-    /// 解析 config/-T 值；未知返回 None（调用方回退默认）
+    /// 解析 cycle 键值；未知返回 None（调用方回退默认）
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "sequential" => Some(Self::Sequential),
             "list-loop" => Some(Self::ListLoop),
             "single-loop" => Some(Self::SingleLoop),
-            "shuffle" => Some(Self::Shuffle),
-            "random-loop" => Some(Self::RandomLoop),
             "heart" => Some(Self::Heart),
             _ => None,
         }
+    }
+}
+
+/// 两轴组合态（存储与下发的唯一真值）：cycle 循环轴 × shuffle 随机轴。
+/// mpv 侧只承担循环语义（loop-playlist/loop-file），随机一律 ncm 侧洗牌
+///（#26 根因：mpv shuffle 会重排它自己的 playlist 数组致索引错位）；
+/// 心动模式数据源由 feed 层按 cycle 分流（intelligence 接口）
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PlayState {
+    pub cycle: Cycle,
+    pub shuffle: bool,
+}
+
+impl Default for PlayState {
+    /// 默认顺序播放（人打开播放器的预期是按列表顺序放，#27 拍板）
+    fn default() -> Self {
+        Self::new(Cycle::Sequential, false)
+    }
+}
+
+impl PlayState {
+    pub const fn new(cycle: Cycle, shuffle: bool) -> Self {
+        Self { cycle, shuffle }
+    }
+    /// shuffle 是否真正生效：心动/单曲循环下**保留但不生效**（intelligence 流
+    /// 与 loop-file 吃掉随机语义，按 S 提示无效）
+    pub fn effective_shuffle(self) -> bool {
+        self.shuffle && matches!(self.cycle, Cycle::Sequential | Cycle::ListLoop)
+    }
+    /// Tab 切循环轴（保留 shuffle 态）
+    pub fn next_cycle(self) -> Self {
+        Self {
+            cycle: self.cycle.next(),
+            shuffle: self.shuffle,
+        }
+    }
+    /// toast/日志显示名：六有效组合沿用旧名（随机播放/随机循环），无效态仅 cycle 名
+    pub fn name(self) -> &'static str {
+        match (self.cycle, self.effective_shuffle()) {
+            (Cycle::Sequential, false) => "顺序播放",
+            (Cycle::Sequential, true) => "随机播放",
+            (Cycle::ListLoop, false) => "列表循环",
+            (Cycle::ListLoop, true) => "随机循环",
+            (Cycle::SingleLoop, _) => "单曲循环",
+            (Cycle::Heart, _) => "心动模式",
+        }
+    }
+    /// config/-T 序列化：`cycle[,shuffle]`（单测往返与后续 config 回写用）
+    #[allow(dead_code)] // 当前仅单测调用；config 回写场景接入时自然启用
+    pub fn key(self) -> String {
+        if self.shuffle {
+            format!("{},shuffle", self.cycle.key())
+        } else {
+            self.cycle.key().to_string()
+        }
+    }
+    /// 解析 -T/config 值：
+    /// - 新格式 `cycle[,shuffle]`，第二段 `shuffle`|`no-shuffle`（最多两段）
+    /// - 旧六值兼容（0.4.9 及以前）：`shuffle`→(顺序,真)、`random-loop`→(列表循环,真)，
+    ///   `sequential`/`list-loop`/`single-loop`/`heart` 走 cycle 解析（shuffle=假）
+    ///
+    /// 未知返回 None（调用方回退默认）
+    pub fn parse(s: &str) -> Option<Self> {
+        let s = s.trim();
+        match s {
+            "shuffle" => return Some(Self::new(Cycle::Sequential, true)),
+            "random-loop" => return Some(Self::new(Cycle::ListLoop, true)),
+            _ => {}
+        }
+        let mut it = s.split(',').map(str::trim);
+        let cycle = Cycle::parse(it.next()?)?;
+        let shuffle = match it.next() {
+            None => false,
+            Some("shuffle") => true,
+            Some("no-shuffle") | Some("normal") => false,
+            Some(_) => return None,
+        };
+        if it.next().is_some() {
+            return None; // 最多两段
+        }
+        Some(Self::new(cycle, shuffle))
     }
     /// mpv 三属性（启动参数与运行期 set_property 共用；值 = mpv 认的字面量）
     pub fn props(self) -> [(&'static str, &'static str); 3] {
         // shuffle 恒 no（#26 根因）：mpv shuffle 会重排它自己的 playlist 数组，
         // ncm 的 ts[pos] 索引与 mpv 数组从此不同序 → 显示/续入/对账全面错位
         //（0.4.6 实测：启动即重排，显示列表第一项实际播别的）。
-        // 随机一律 ncm 侧洗牌（入队 shuffle + Tab ShuffleTail 重建尾部），
-        // mpv 只承担循环语义；RandomLoop 与 ListLoop 的 mpv 属性相同，
+        // 随机一律 ncm 侧洗牌（入队 shuffle + ShuffleTail 重建尾部），
+        // mpv 只承担循环语义；随机循环与列表循环的 mpv 属性相同，
         // 区别在 ncm 侧是否洗牌
-        let (lp, lf) = match self {
-            Self::Sequential | Self::Shuffle | Self::Heart => ("no", "no"),
-            Self::ListLoop | Self::RandomLoop => ("inf", "no"),
-            Self::SingleLoop => ("no", "inf"),
+        let (lp, lf) = match self.cycle {
+            Cycle::ListLoop => ("inf", "no"),
+            Cycle::SingleLoop => ("no", "inf"),
+            Cycle::Sequential | Cycle::Heart => ("no", "no"),
         };
         [("shuffle", "no"), ("loop-playlist", lp), ("loop-file", lf)]
     }
 }
 
-/// 当前播放模式：Tab（overlay stdin 线程）写、feed/guard 读、启动初始化写
-pub static PLAY_MODE: std::sync::LazyLock<std::sync::RwLock<PlayMode>> =
-    std::sync::LazyLock::new(|| std::sync::RwLock::new(PlayMode::Sequential));
+/// 当前播放状态：Tab/S（overlay stdin 线程）写、feed/guard 读、启动初始化写
+pub static PLAY_STATE: std::sync::LazyLock<std::sync::RwLock<PlayState>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(PlayState::default()));
 
-/// 读当前播放模式（锁中毒回退顺序播放）
-pub fn play_mode() -> PlayMode {
-    *PLAY_MODE.read().unwrap_or_else(|e| e.into_inner())
+/// 读当前播放状态（锁中毒回退顺序播放）
+pub fn play_state() -> PlayState {
+    *PLAY_STATE.read().unwrap_or_else(|e| e.into_inner())
 }
 
-/// 设置当前播放模式（锁中毒按写入值恢复）
-pub fn set_play_mode(m: PlayMode) {
-    *PLAY_MODE.write().unwrap_or_else(|e| e.into_inner()) = m;
+/// 设置当前播放状态（锁中毒按写入值恢复）
+pub fn set_play_state(st: PlayState) {
+    *PLAY_STATE.write().unwrap_or_else(|e| e.into_inner()) = st;
 }
 
-/// 把模式三属性下发给 mpv（运行期 Tab 切换用；启动初始值走命令行参数免时序竞态）。
+/// 把模式三属性下发给 mpv（运行期 Tab/S 切换用；启动初始值走命令行参数免时序竞态）。
 /// cfg(unix)：内部走 ipc_send（unix-only），与 stdin 键盘接管同域
 #[cfg(unix)]
-pub async fn apply_play_mode(sock: &Path, m: PlayMode, req_id: &mut u64) {
-    for (k, v) in m.props() {
+pub async fn apply_play_mode(sock: &Path, st: PlayState, req_id: &mut u64) {
+    for (k, v) in st.props() {
         *req_id += 1;
         let cmd = serde_json::json!({ "command": ["set_property", k, v] }).to_string();
         let _ = ipc_send(sock, &cmd).await;
@@ -298,20 +368,45 @@ pub fn spawn_key_reader(
             }
             match b {
                 b'\t' => {
-                    // Tab 切换播放模式（#25）：随机→心动→随机循环→列表循环→单曲循环
-                    let m = play_mode().next();
-                    set_play_mode(m);
-                    apply_play_mode(&sock, m, &mut req_id).await;
-                    // 切到随机模式：mpv shuffle 恒 no（#26），随机由 ncm 侧洗牌——
-                    // 通知 guard 洗牌 srcs+queue 未播尾部并重建 mpv 尾部（同序）
-                    if matches!(m, PlayMode::Shuffle | PlayMode::RandomLoop) {
+                    // Tab 切循环轴（m1187 拍板）：顺序→列表循环→单曲循环→心动→…
+                    let before = play_state();
+                    let st = before.next_cycle();
+                    set_play_state(st);
+                    apply_play_mode(&sock, st, &mut req_id).await;
+                    // shuffle 从「无效/关」→「生效」的边界才洗尾部（mpv shuffle 恒
+                    // no #26，随机由 ncm 侧洗牌重建 mpv 尾部同序）；不像旧版每次
+                    // 进随机态都重洗——切回再切到不打乱已洗的尾部
+                    if !before.effective_shuffle() && st.effective_shuffle() {
                         nav.lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .push_back(NavCmd::ShuffleTail);
                         NAV_NOTIFY.notify_one();
                     }
-                    crate::log::info("key", &format!("Tab 模式 → {}", m.key()));
-                    feedback(format!("模式 · {}", m.name()));
+                    crate::log::info("key", &format!("Tab 循环轴 → {}", st.cycle.key()));
+                    feedback(format!("模式 · {}", st.name()));
+                }
+                b'S' => {
+                    // S 随机开关（m1187 拍板：与循环轴独立的第二快捷键）
+                    let before = play_state();
+                    if matches!(before.cycle, Cycle::SingleLoop | Cycle::Heart) {
+                        // 心动/单曲循环下 shuffle 保留但不生效，按键只提示不翻转
+                        feedback("当前循环模式下随机无效");
+                        continue;
+                    }
+                    let st = PlayState::new(before.cycle, !before.shuffle);
+                    set_play_state(st);
+                    apply_play_mode(&sock, st, &mut req_id).await;
+                    if !before.effective_shuffle() && st.effective_shuffle() {
+                        nav.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push_back(NavCmd::ShuffleTail);
+                        NAV_NOTIFY.notify_one();
+                    }
+                    crate::log::info(
+                        "key",
+                        &format!("S 随机 → {}", if st.shuffle { "开" } else { "关" }),
+                    );
+                    feedback(format!("随机{}", if st.shuffle { "开" } else { "关" }));
                 }
                 b' ' => {
                     req_id += 1;
@@ -389,7 +484,7 @@ pub fn spawn_key_reader(
                     eprintln!(
                         "{}",
                         crate::ui::dim(
-                            "键位: 空格 暂停 · 0/9/*/ 音量 · ←/→ 快退快进 · </> 上/下曲 · ,/. 微调 · m 静音 · f 全屏 · d 下载 · l 收藏 · u 取消 · t 踩 · q 退出"
+                            "键位: 空格 暂停 · 0/9/*/ 音量 · ←/→ 快退快进 · </> 上/下曲 · ,/. 微调 · Tab 循环轴 · S 随机 · m 静音 · f 全屏 · d 下载 · l 收藏 · u 取消 · t 踩 · q 退出"
                         )
                     );
                     CANVAS_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1475,7 +1570,116 @@ fn fmt_t(s: f64) -> String {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::{current_line, useful_log, LyricTrack};
+    use super::{current_line, useful_log, Cycle, LyricTrack, PlayState};
+
+    // —— 两轴播放状态（m1187 拍板）——
+    // 解析：旧六值兼容 + 新 cycle[,shuffle] 两段格式
+    #[test]
+    fn playstate_parse_legacy_six_values() {
+        assert_eq!(
+            PlayState::parse("sequential"),
+            Some(PlayState::new(Cycle::Sequential, false))
+        );
+        assert_eq!(
+            PlayState::parse("list-loop"),
+            Some(PlayState::new(Cycle::ListLoop, false))
+        );
+        assert_eq!(
+            PlayState::parse("single-loop"),
+            Some(PlayState::new(Cycle::SingleLoop, false))
+        );
+        assert_eq!(
+            PlayState::parse("heart"),
+            Some(PlayState::new(Cycle::Heart, false))
+        );
+        // 旧随机值 → shuffle=真（原六枚举的组合语义）
+        assert_eq!(
+            PlayState::parse("shuffle"),
+            Some(PlayState::new(Cycle::Sequential, true))
+        );
+        assert_eq!(
+            PlayState::parse("random-loop"),
+            Some(PlayState::new(Cycle::ListLoop, true))
+        );
+    }
+
+    #[test]
+    fn playstate_parse_pair_and_reject() {
+        assert_eq!(
+            PlayState::parse("list-loop,shuffle"),
+            Some(PlayState::new(Cycle::ListLoop, true))
+        );
+        assert_eq!(
+            PlayState::parse("heart,shuffle"),
+            Some(PlayState::new(Cycle::Heart, true))
+        );
+        assert_eq!(
+            PlayState::parse("sequential,no-shuffle"),
+            Some(PlayState::new(Cycle::Sequential, false))
+        );
+        // 三段/未知第二段/未知 cycle 一律拒绝（调用方回退默认）
+        assert!(PlayState::parse("a,b,c").is_none());
+        assert!(PlayState::parse("list-loop,maybe").is_none());
+        assert!(PlayState::parse("nope").is_none());
+        // 序列化往返
+        let st = PlayState::new(Cycle::ListLoop, true);
+        assert_eq!(PlayState::parse(&st.key()), Some(st));
+    }
+
+    // Tab 循环轴：四态回绕且保留 shuffle 态
+    #[test]
+    fn next_cycle_wraps_and_keeps_shuffle() {
+        let st = PlayState::new(Cycle::Sequential, true);
+        let st = st.next_cycle();
+        assert_eq!(st.cycle, Cycle::ListLoop);
+        assert!(st.shuffle);
+        let st = st.next_cycle();
+        assert_eq!(st.cycle, Cycle::SingleLoop);
+        let st = st.next_cycle();
+        assert_eq!(st.cycle, Cycle::Heart);
+        let st = st.next_cycle();
+        assert_eq!(st.cycle, Cycle::Sequential);
+        assert!(st.shuffle, "切循环轴必须保留随机态");
+    }
+
+    // 心动/单曲循环下 shuffle 保留但不生效
+    #[test]
+    fn effective_shuffle_gated_by_cycle() {
+        assert!(PlayState::new(Cycle::Sequential, true).effective_shuffle());
+        assert!(PlayState::new(Cycle::ListLoop, true).effective_shuffle());
+        assert!(!PlayState::new(Cycle::SingleLoop, true).effective_shuffle());
+        assert!(!PlayState::new(Cycle::Heart, true).effective_shuffle());
+        assert!(!PlayState::new(Cycle::Sequential, false).effective_shuffle());
+    }
+
+    // mpv 三属性按循环轴下发、shuffle 恒 no（#26）
+    #[test]
+    fn props_follow_cycle_shuffle_always_no() {
+        let p = |st: PlayState| {
+            let m: std::collections::HashMap<_, _> = st.props().into_iter().collect();
+            (
+                m["loop-playlist"].to_string(),
+                m["loop-file"].to_string(),
+                m["shuffle"].to_string(),
+            )
+        };
+        assert_eq!(
+            p(PlayState::default()),
+            ("no".into(), "no".into(), "no".into())
+        );
+        assert_eq!(
+            p(PlayState::new(Cycle::ListLoop, true)),
+            ("inf".into(), "no".into(), "no".into())
+        );
+        assert_eq!(
+            p(PlayState::new(Cycle::SingleLoop, false)),
+            ("no".into(), "inf".into(), "no".into())
+        );
+        assert_eq!(
+            p(PlayState::new(Cycle::Heart, true)),
+            ("no".into(), "no".into(), "no".into())
+        );
+    }
 
     // mpv stderr 过滤：噪声丢弃、错误/设备行保留
     #[test]

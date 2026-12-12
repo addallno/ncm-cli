@@ -188,8 +188,13 @@ enum Commands {
         /// 最多播放 N 首，0 为全部
         #[arg(help_heading = "队列", short = 'n', long, default_value_t = 0)]
         limit: u32,
-        /// 初始播放模式 shuffle|heart|random-loop|list-loop|single-loop（默认 shuffle，播放中 Tab 循环切换）
-        #[arg(help_heading = "队列", short = 'T', long = "mode", value_name = "MODE", value_parser = ["sequential", "list-loop", "single-loop", "shuffle", "random-loop", "heart"])]
+        /// 初始播放模式 cycle[,shuffle]：cycle=sequential|list-loop|single-loop|heart，第二段 shuffle|no-shuffle（如 list-loop,shuffle）；也接受旧值 shuffle/random-loop。默认顺序播放，播放中 Tab 切循环轴、S 开关随机
+        #[arg(help_heading = "队列", short = 'T', long = "mode", value_name = "MODE",
+            value_parser = |s: &str| if player::PlayState::parse(s).is_some() {
+                Ok(s.to_string())
+            } else {
+                Err("须为 cycle[,shuffle]（如 list-loop,shuffle）或旧值 shuffle/random-loop".to_string())
+            })]
         mode: Option<String>,
         /// 指定播放器程序，探测 NCM_PLAYER、mpv、ffplay
         #[arg(help_heading = "播放器", long, value_name = "CMD")]
@@ -2402,19 +2407,19 @@ async fn run(cli: Cli) -> Result<i32> {
             }
             let quality = quality.unwrap_or_else(config::default_quality);
             let _ = quality_br(&quality)?;
-            // 初始播放模式（#25/#27 拍板）：-T > config play.mode > 默认顺序播放；
-            // set_play_mode 供 feed/Tab 读，mpv 启动参数在 args 构造处下发
-            let init_mode = mode
+            // 初始播放状态（#25/#27 拍板，m1187 两轴化）：-T > config play.mode > 默认顺序播放；
+            // set_play_state 供 feed/Tab 读，mpv 启动参数在 args 构造处下发
+            let init_state = mode
                 .as_deref()
-                .and_then(player::PlayMode::parse)
+                .and_then(player::PlayState::parse)
                 .or_else(|| {
                     config::get("play.mode")
                         .ok()
                         .flatten()
-                        .and_then(|v| player::PlayMode::parse(&v))
+                        .and_then(|v| player::PlayState::parse(&v))
                 })
-                .unwrap_or(player::PlayMode::Sequential);
-            player::set_play_mode(init_mode);
+                .unwrap_or_default();
+            player::set_play_state(init_state);
             // 下载目录：-o > config download-dir > 当前目录（--save 与快捷下载共用）
             let out_dir = output
                 .clone()
@@ -2565,11 +2570,7 @@ async fn run(cli: Cli) -> Result<i32> {
             }
             // 随机模式入队洗牌（#26）：mpv shuffle 恒 no，入队序 = mpv 序保持同序；
             // Tab 运行期切随机走 guard ShuffleTail（洗尾部+重建 mpv 尾部）
-            if matches!(
-                init_mode,
-                player::PlayMode::Shuffle | player::PlayMode::RandomLoop
-            ) && songs.len() > 1
-            {
+            if init_state.effective_shuffle() && songs.len() > 1 {
                 for (i, j) in shuffle_swaps(songs.len()) {
                     songs.swap(i, j);
                 }
@@ -2935,7 +2936,7 @@ async fn run(cli: Cli) -> Result<i32> {
             if is_mpv {
                 // 初始播放模式三属性（#25）：启动命令行下发免 IPC 时序竞态，
                 // 播放中 Tab 切换走 set_property（player::apply_play_mode）
-                for (k, v) in init_mode.props() {
+                for (k, v) in init_state.props() {
                     args.push(format!("--{k}={v}"));
                 }
                 // 抑制 mpv 状态/info 行防止刷屏（歌词底行或每首提示接管输出）；
@@ -4991,10 +4992,9 @@ async fn guard_loop(
                                                     // ncm）——头部直链若已过期（~10min），回卷瞬间 403 逐项跳过直至
                                                     // mpv 整表 broken 退出、ncm 跟退。提前把头部 [0,6) 刷鲜：最后一首
                                                     // 时长 3-4min > 60s 刷新周期，来得及在回卷前完成
-            let near_end = matches!(
-                player::play_mode(),
-                player::PlayMode::ListLoop | player::PlayMode::RandomLoop
-            ) && cur + 6 >= count as usize;
+                                                    // 回卷预热条件 = 循环轴在列表循环（含随机循环=列表循环+随机；#31）
+            let near_end =
+                player::play_state().cycle == player::Cycle::ListLoop && cur + 6 >= count as usize;
             let snapshot: Vec<(u64, usize, PlaySrc)> = {
                 let q = queue.read().unwrap_or_else(|e| e.into_inner());
                 let s = srcs.read().unwrap_or_else(|e| e.into_inner());
@@ -5240,7 +5240,7 @@ async fn guard_loop(
             // 心动：songId=当前曲 id，从正在播的曲推荐相似；拿不到当前曲
             // 或接口失败/空 → 下方回退私人FM（防接口挂了漫游停摆）
             let mut fm = Vec::new();
-            if player::play_mode() == player::PlayMode::Heart {
+            if player::play_state().cycle == player::Cycle::Heart {
                 let cur_id = queue
                     .read()
                     .unwrap_or_else(|e| e.into_inner())
