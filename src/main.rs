@@ -598,35 +598,89 @@ async fn fetch_row(
     mirror_first: bool,
 ) -> (Option<Value>, String, String, &'static str) {
     let mut row = Value::Null;
-    let mut source = String::new();
+    // 未初始化声明：下方所有路径（竞速两分支/非无损分支）都会赋值
+    let mut source: String;
     let mut last_err = String::new();
 
-    if wanted_flac {
-        let (url, name, err) = source::resolve_lossless(ncm, id).await;
-        if let Some(url) = url {
-            row = json!({"url": url, "br": 999_000});
-            source = name.to_string();
-        } else {
-            last_err = err;
-        }
-    }
+    let br = quality_br(quality).unwrap_or(999_000);
 
-    if row.is_null() {
-        match ncm
-            .player_url(id, quality_br(quality).unwrap_or(999_000))
-            .await
-        {
+    if wanted_flac {
+        // 竞速（m1196 取址提速）：官方 player_url 与第三方无损（resolve_lossless
+        // 内部已三源 select_all）并行发出，先回且完整者赢——原为串行（无损全链
+        // 失败才试官方），感知耗时 = 两链之和；竞速 = 较短者。先回者不完整
+        //（无版权/仅试听）时继续等另一路，都不完整走下方 VIP/mirror 兜底。
+        // 官方先回完整时 source=官方（原无损优先会用第三方源，两者同为 flac
+        // 999000 音质，取更快者即本改动的意义）
+        let off = Box::pin(async {
+            match ncm.player_url(id, br).await {
+                Ok(r) => (r, String::new()),
+                Err(e) => (Value::Null, format!("官方: {e}")),
+            }
+        });
+        let loss = Box::pin(source::resolve_lossless(ncm, id));
+        match futures_util::future::select(off, loss).await {
+            futures_util::future::Either::Left(((orow, oerr), loss_rest)) => {
+                if !row_incomplete(&orow) {
+                    row = orow;
+                    source = "官方".into();
+                } else {
+                    // 官方先回但不完整：等第三方无损兜底
+                    let (url, name, lerr) = loss_rest.await;
+                    if let Some(url) = url {
+                        row = json!({"url": url, "br": 999_000});
+                        source = name.to_string();
+                        if !oerr.trim().is_empty() {
+                            last_err = oerr;
+                        }
+                    } else {
+                        row = orow; // 不完整的官方结果留给下方 VIP/mirror 兜底
+                        source = "官方".into();
+                        last_err = if lerr.trim().is_empty() {
+                            oerr
+                        } else if oerr.trim().is_empty() {
+                            lerr
+                        } else {
+                            format!("{oerr}；{lerr}")
+                        };
+                    }
+                }
+            }
+            futures_util::future::Either::Right(((url, name, lerr), off_rest)) => {
+                if let Some(url) = url {
+                    row = json!({"url": url, "br": 999_000});
+                    source = name.to_string();
+                } else {
+                    // 第三方先回但全失败：等官方
+                    last_err = lerr;
+                    let (orow, oerr) = off_rest.await;
+                    row = orow;
+                    source = "官方".into();
+                    if !oerr.trim().is_empty() {
+                        last_err = if last_err.trim().is_empty() {
+                            oerr
+                        } else {
+                            format!("{last_err}；{oerr}")
+                        };
+                    }
+                }
+            }
+        }
+    } else {
+        // 非无损场景：官方单一主源（原样，语义不变）
+        match ncm.player_url(id, br).await {
             Ok(r) => row = r,
-            Err(e) => last_err = format!("{last_err} 官方: {e}"),
+            Err(e) => last_err = format!("官方: {e}"),
         }
         source = "官方".into();
+    }
 
+    // 兜底（m1196 统一提出）：官方与无损已在上方试过——VIP 换号 / mirror /
+    // 第三方按 mirror_first 场景顺序补位。原 `row.is_null()` 块改判
+    // row_incomplete：竞速先回的不完整官方结果也要能进兜底，且不再重复发官方
+    if row_incomplete(&row) {
         // 当前账号取不到（无版权/-110 需 VIP/仅试听）且有 VIP 备用号：换号重取一次
         if let Some(v) = vip.filter(|_| row_incomplete(&row)) {
-            match v
-                .player_url(id, quality_br(quality).unwrap_or(999_000))
-                .await
-            {
+            match v.player_url(id, br).await {
                 Ok(r) if !row_incomplete(&r) => {
                     row = r;
                     source = "官方·VIP".into();
@@ -649,7 +703,7 @@ async fn fetch_row(
         if official_bad && mirror_first && mirror::enabled() {
             mirror_fallback(id, &mut row, &mut source, &mut last_err).await;
         }
-        // 第三方源（lossless 请求已在上方试过，不重复）
+        // 第三方源（lossless 竞速已在上方试过，不重复）
         if official_bad && row_incomplete(&row) && !wanted_flac {
             tp_fallback(ncm, id, &mut row, &mut source, &mut last_err).await;
         }
@@ -2664,14 +2718,13 @@ async fn run(cli: Cli) -> Result<i32> {
                     }
                 }
             }
-            // 分批取址：mpv+unix 下只预取前 play.prefetch 首在线地址（网易直链
-            // 约 10 分钟过期，全量预取会让长队列后段 403 雪崩），其余随播随取
+            // 分批取址（m1196 首首优先开播）：mpv+unix 下只取第 1 首在线地址
+            // 即 spawn mpv 出声——感知开播耗时 = 首首单首，而非全批最慢首
+            // （原 prefetch=6 需 6 首全取完 12-20s+）；其余曲进 pending 由
+            // guard 续取流水线（`while pos+8>count`，#29）边播边取，网易直链
+            // 10 分钟过期的 403 雪崩问题天然覆盖（随播随取不囤积）
             let batching = cfg!(unix) && is_mpv;
-            let prefetch = if batching {
-                config::play_prefetch()
-            } else {
-                usize::MAX
-            };
+            let prefetch = if batching { 1 } else { usize::MAX };
             let missing: Vec<usize> = slots
                 .iter()
                 .enumerate()
@@ -2685,7 +2738,10 @@ async fn run(cli: Cli) -> Result<i32> {
                     .map(|&i| tracks[i].clone())
                     .collect();
                 if !save {
-                    ui::step(&format!("取址 · {desc} · {} / {total} 首", sub.len()));
+                    ui::step(&format!(
+                        "取址 · {desc} · 首曲开播（余 {} 首随播随取）",
+                        missing.len().saturating_sub(sub.len())
+                    ));
                 }
                 let got = fetch_urls(&ncm, vip_ncm.as_ref(), &sub, &quality).await;
                 for (idx, r) in missing.iter().take(prefetch).zip(got) {
@@ -4068,7 +4124,9 @@ async fn fetch_urls(
 ) -> Vec<Result<(String, u64, String), String>> {
     use futures_util::future::join_all;
     let wanted_flac = matches!(quality, "lossless" | "hires");
-    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+    // 并发 16（m1196 取址提速）：IO 型网络等待，8→16 缩短全量取址尾部拖尾
+    // （首首开播后启动批只剩 1 首，此处主要惠及非 batching 全量取址场景）
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(16));
     let sem = &sem;
     join_all(tracks.iter().map(|t| async move {
         let _permit = sem.acquire().await.expect("信号量未关闭");

@@ -11,7 +11,7 @@
 //! - `play.show-comments`：切曲行是否显示评论总数 `评N`（默认 false，开启后切曲后台补取）
 //! - `download.jobs`：默认并发下载数（默认 1，1-16，`-j` 未指定时回退）
 //! - `mirror`：解锁音源地址（默认 `127.0.0.1:3000,3100`，`none` 禁用，逗号分隔多候选）
-//! - `play.prefetch`：分批取址预取首数（默认 6，1-64，防网易直链过期 403 雪崩）
+//! - `play.prefetch`：（v0.4.13 起废弃）原分批取址预取首数，首首开播后不再生效，键保留接受旧配置
 //! - `profile.<板块>`：板块 → 登录会话 profile 名（`login --profile <名>` 保存的凭据）
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{Map, Value};
@@ -418,15 +418,9 @@ pub fn mirror() -> Option<String> {
     get("mirror").ok().flatten()
 }
 
-/// 分批取址预取首数（`play.prefetch`，1-64；防网易直链 ~10min 过期 403 雪崩）
-pub fn play_prefetch() -> usize {
-    get("play.prefetch")
-        .ok()
-        .flatten()
-        .and_then(|v| v.parse().ok())
-        .filter(|n: &usize| (1..=64).contains(n))
-        .unwrap_or(6)
-}
+// （v0.4.13 起废弃）分批取址预取首数：首首开播（只取第 1 首即 spawn mpv）
+// 取代了启动批预取，其余曲由 guard 续取流水线（pos+8 窗口）随播随取。
+// `play.prefetch` 键保留接受（校验/默认值不变），避免旧 config.toml 报未知键
 
 /// 板块绑定的会话 profile 名（未绑定返回 None → 回退默认凭据）
 pub fn profile_for(section: &str) -> Option<String> {
@@ -552,7 +546,9 @@ pub(crate) mod tests {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fresh("mirror-prefetch-jobs");
         assert_eq!(mirror(), None);
-        assert_eq!(play_prefetch(), 6);
+        // play.prefetch 键保留接受（v0.4.13 起 play_prefetch() 已删、首首开播
+        // 取代启动批预取），此处只验证键仍可读写不报未知
+        assert_eq!(get("play.prefetch").ok().flatten(), None);
         assert_eq!(download_jobs(), 1);
         set("mirror", "127.0.0.1:3000,127.0.0.1:3100").unwrap();
         assert_eq!(mirror().as_deref(), Some("127.0.0.1:3000,127.0.0.1:3100"));
@@ -560,7 +556,7 @@ pub(crate) mod tests {
         assert_eq!(mirror().as_deref(), Some("none"));
         assert!(set("mirror", "a b").is_err());
         set("play.prefetch", "12").unwrap();
-        assert_eq!(play_prefetch(), 12);
+        assert_eq!(get("play.prefetch").ok().flatten().as_deref(), Some("12"));
         assert!(set("play.prefetch", "0").is_err());
         assert!(set("play.prefetch", "65").is_err());
         assert!(set("play.prefetch", "x").is_err());
