@@ -4247,6 +4247,7 @@ fn dispatch_quick_reqs(
                     .ids
                     .contains(&id)
                 {
+                    crate::player::progress_done(); // 旁路：清按键瞬间的进度动画
                     crate::player::toast(&format!("◌ 「{label}」已喜欢过"));
                     continue;
                 }
@@ -4260,6 +4261,7 @@ fn dispatch_quick_reqs(
                     .ids
                     .contains(&id)
                 {
+                    crate::player::progress_done(); // 旁路：清按键瞬间的进度动画
                     crate::player::toast(&format!("◌ 「{label}」未收藏"));
                     continue;
                 }
@@ -4286,6 +4288,9 @@ fn dispatch_quick_reqs(
     let like_ncm = dl_ncm.clone();
     let liked = liked.clone();
     let h = tokio::spawn(async move {
+        // 进度动画守卫（m1198）：本任务所有退出路径（pid 取失败提前 return、
+        // 批量/逐首成功、失败）Drop 时自动清按键瞬间的 braille 进度提示
+        let _pg = player::ProgressGuard;
         // 红心歌单 id：优先复用共享状态；未就绪则自查一次并写回
         let mut pid = liked.read().unwrap_or_else(|e| e.into_inner()).red_pid;
         if pid.is_none() {

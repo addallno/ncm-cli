@@ -546,10 +546,25 @@ pub fn spawn_key_reader(
                     .await;
                     match locked {
                         Some((id, label)) => {
+                            // like/unlike 按键瞬间出 braille 进度动画（m1198），
+                            // 不等 guard 轮询——用户按了立刻看到命令已收到
+                            if matches!(kind, Quick::Like | Quick::Unlike) {
+                                progress_start(format!(
+                                    "{}「{label}」…",
+                                    if kind == Quick::Like {
+                                        "正在喜欢"
+                                    } else {
+                                        "正在取消喜欢"
+                                    }
+                                ));
+                            }
                             QUICK_REQS
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .push((kind, id, label));
+                            // 即时唤醒 guard 消费（m1198 提速）：原等 2s select
+                            // 或上轮 guard 跑完（取址轮可达数十秒），按键反馈延迟大
+                            NAV_NOTIFY.notify_one();
                         }
                         // 空闲(pos=-1)/IPC 失败/越界：明确提示，不再静默吞键
                         None => feedback("× 无法锁定当前曲目"),
@@ -1396,6 +1411,77 @@ pub(crate) fn canvas_lock() -> std::sync::MutexGuard<'static, ()> {
 static FEEDBACK: std::sync::Mutex<Option<(String, std::time::Instant, bool)>> =
     std::sync::Mutex::new(None);
 
+/// 进行中操作的进度提示（m1198）：like/unlike 按键瞬间即出 braille 盲文动画，
+/// 覆盖「按键→guard 消费→API 往返」全程，完成后由调用方清掉换结果 toast；
+/// 10s 兜底过期——漏清路径动画也不会永久卡住状态栏
+#[cfg(unix)]
+static PROGRESS: std::sync::Mutex<Option<(String, std::time::Instant)>> =
+    std::sync::Mutex::new(None);
+
+/// braille 盲文加载帧（用户点名的经典 ⠋⠙⠹ 动画），90ms 一帧
+#[cfg(unix)]
+const PROGRESS_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+#[cfg(unix)]
+const PROGRESS_TTL: Duration = Duration::from_secs(10);
+
+/// 结束进度提示的 RAII 守卫：like 任务所有退出路径（成功/失败/提前 return）
+/// 自动清动画，防漏调 progress_done 让状态栏卡在加载帧
+#[cfg(unix)]
+pub struct ProgressGuard;
+
+#[cfg(unix)]
+impl Drop for ProgressGuard {
+    fn drop(&mut self) {
+        progress_done();
+    }
+}
+
+/// 开始进度提示：按键瞬间调用（即时反馈，不等 guard 轮询）；
+/// 起后台刷新循环每 100ms 置 dirty 驱动动画换帧（overlay 400ms tick 渲染）
+#[cfg(unix)]
+pub fn progress_start(msg: impl Into<String>) {
+    *PROGRESS.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((msg.into(), std::time::Instant::now()));
+    // 清旧结果提示：上一条 2s TTL 内的 FEEDBACK 会盖住新动画（feedback_now
+    // 判定 progress 优先），新操作语义上应立即接管状态栏
+    *FEEDBACK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    CANVAS_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
+    tokio::spawn(async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let done = {
+                let mut g = PROGRESS.lock().unwrap_or_else(|e| e.into_inner());
+                match g.as_ref() {
+                    None => true,
+                    Some((_, at)) if at.elapsed() >= PROGRESS_TTL => {
+                        *g = None; // 兜底过期：清掉并停刷
+                        true
+                    }
+                    Some(_) => false,
+                }
+            };
+            if done {
+                break;
+            }
+            CANVAS_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+}
+
+/// 结束进度提示（结果 toast 写入前调用，让位给结果反馈）
+#[cfg(unix)]
+pub fn progress_done() {
+    let had = PROGRESS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .is_some();
+    if had {
+        CANVAS_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// 切曲反馈兜底超时：hold 反馈等 pos 变化清除，切失败时最多挂 10s
 #[cfg(unix)]
 const FEEDBACK_HOLD_TTL: Duration = Duration::from_secs(10);
@@ -1440,6 +1526,18 @@ pub fn feedback_clear_hold() {
 /// 普通反馈 2s；hold 反馈持续到 pos 变化清除或 10s 兜底
 #[cfg(unix)]
 fn feedback_now() -> Option<String> {
+    // 进行中操作的 braille 动画优先（m1198）：结果 toast 总在 progress_done
+    // 之后才写入 FEEDBACK，两者天然不同时刻活跃
+    {
+        let g = PROGRESS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((msg, at)) = g.as_ref() {
+            if at.elapsed() < PROGRESS_TTL {
+                let frame = PROGRESS_FRAMES
+                    [(at.elapsed().as_millis() / 90) as usize % PROGRESS_FRAMES.len()];
+                return Some(format!("{frame} {msg}"));
+            }
+        }
+    }
     let g = FEEDBACK.lock().unwrap_or_else(|e| e.into_inner());
     g.as_ref().and_then(|(m, at, hold)| {
         let ttl = if *hold {
