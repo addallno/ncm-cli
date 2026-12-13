@@ -833,6 +833,66 @@ type BackfillAttempts = std::sync::Arc<
     std::sync::Mutex<std::collections::HashMap<u64, (std::time::Instant, std::time::Instant)>>,
 >;
 
+/// 歌词补取尝试记录：曲 id → (上次发起时刻, 已尝试次数)
+#[cfg(unix)]
+type LyricAttempts =
+    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u64, (std::time::Instant, u8)>>>;
+
+#[cfg(unix)]
+static LYRIC_ATTEMPTS: std::sync::LazyLock<LyricAttempts> =
+    std::sync::LazyLock::new(|| std::sync::Arc::new(std::sync::Mutex::new(Default::default())));
+
+/// 歌词空轨后台重试（m1193）：guard 续取/启动批量取歌词 4s 超时失败后原永不
+/// 重试，整首只剩歌名占位——切曲与每秒事件触发，按曲 id 去抖 3s、每曲最多
+/// 5 次（纯音乐无歌词不空转），取到即写回并重画（按曲 id 匹配且当前仍空，
+/// 防 guard 续入新轨覆盖）
+#[cfg(unix)]
+fn spawn_lyric_retry(
+    ncm: &crate::api::Ncm,
+    tracks: &Arc<std::sync::RwLock<Vec<LyricTrack>>>,
+    tid: u64,
+) {
+    if tid == 0 {
+        return;
+    }
+    let now = std::time::Instant::now();
+    const GAP: std::time::Duration = std::time::Duration::from_secs(3);
+    const MAX_TRY: u8 = 5;
+    {
+        let mut m = LYRIC_ATTEMPTS.lock().unwrap_or_else(|e| e.into_inner());
+        match m.get_mut(&tid) {
+            Some((last, n)) => {
+                if now.duration_since(*last) < GAP || *n >= MAX_TRY {
+                    return;
+                }
+                *last = now;
+                *n += 1;
+            }
+            None => {
+                m.insert(tid, (now, 1));
+            }
+        }
+    }
+    let ncm = ncm.clone();
+    let tracks = tracks.clone();
+    tokio::spawn(async move {
+        const TIMEOUT: Duration = Duration::from_secs(6);
+        let Ok(Ok(v)) = tokio::time::timeout(TIMEOUT, ncm.lyric(tid)).await else {
+            return; // 超时/失败：等下轮（3s 去抖、5 次上限）再试
+        };
+        let lines = crate::lrc::timeline_from_lyric(&v);
+        if lines.is_empty() {
+            return;
+        }
+        let mut ts = tracks.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = ts.iter_mut().find(|t| t.id == tid && t.lines.is_empty()) {
+            t.lines = lines;
+            drop(ts);
+            CANVAS_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+}
+
 /// 按需后台补取当前曲喜欢人数/评论数。
 /// 每次切曲/每秒事件都会调用（内部按曲 id 去抖 6s，防重复请求被风控），
 /// 请求在后台任务执行（2s 超时，不阻塞 overlay 事件循环——旧实现同步等 1s
@@ -1010,22 +1070,30 @@ async fn overlay_loop(
             last_line = None; // 切曲后重置，等新 time-pos
             last_sec = None;
             cur_t = 0.0;
-            dur = None;
+            // dur 不清（m1193）：duration 事件可能先于本宏到达（observe 顺序
+            // 不定），清了之后同值时长 mpv 不再推 → 进度条永久消失；沿用旧值
+            // 等新曲 duration 覆盖（不同值必推、相同值沿用恰好正确、探测中
+            // mpv 推 null 也会随后推真值）
+            //（原 `dur = None` 是进度条偶发不显示的根因）
             // 歌单/搜索来源 Track 无 likeCount/评论数：切曲时发起后台
             // 补取（2s 超时不阻塞事件循环，按曲 id 去抖 6s，失败自动重试）
             {
-                let (tid, want_red, want_cmt) = {
+                let (tid, want_red, want_cmt, no_lyric) = {
                     let ts = tracks.read().unwrap_or_else(|e| e.into_inner());
                     match ts.get(cur_idx) {
                         Some(t) => (
                             t.id,
                             t.like_count.is_none(),
                             disp.show_comments && t.comment_count.is_none(),
+                            t.lines.is_empty(),
                         ),
-                        None => (0, false, false),
+                        None => (0, false, false, false),
                     }
                 };
                 spawn_backfill(ncm, tracks, &attempts, tid, want_red, want_cmt);
+                if no_lyric {
+                    spawn_lyric_retry(ncm, tracks, tid); // 切曲歌词空：立即补（m1193）
+                }
             }
             let ts = tracks.read().unwrap_or_else(|e| e.into_inner());
             // 切曲往滚动历史打一行歌名（先清底行，行独立可回翻）；
@@ -1111,15 +1179,21 @@ async fn overlay_loop(
                         let sig = got.as_ref().map(|(s, _)| *s);
                         if sig != last_sig || last_sec != Some(sec) {
                             // 切曲补取失败/被跳过时，播放中按秒重试直到取到
-                            let (tid, want_red, want_cmt) = match ts.get(cur_idx) {
+                            let (tid, want_red, want_cmt, no_lyric) = match ts.get(cur_idx) {
                                 Some(tk) => (
                                     tk.id,
                                     tk.like_count.is_none(),
                                     disp.show_comments && tk.comment_count.is_none(),
+                                    tk.lines.is_empty(),
                                 ),
-                                None => (0, false, false),
+                                None => (0, false, false, false),
                             };
                             spawn_backfill(ncm, tracks, &attempts, tid, want_red, want_cmt);
+                            if no_lyric {
+                                // 每秒事件持续补（内部 3s 去抖、5 次上限），
+                                // 覆盖切曲那次 4s 超时失败的场景（m1193）
+                                spawn_lyric_retry(ncm, tracks, tid);
+                            }
                             last_sig = sig;
                             last_sec = Some(sec);
                             // 比对用 Copy 的 sig，行真变了才 move owned 进 last_line
