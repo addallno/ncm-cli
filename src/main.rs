@@ -2658,8 +2658,7 @@ async fn run(cli: Cli) -> Result<i32> {
                             songs
                                 .iter()
                                 .find(|s| {
-                                    let title =
-                                        s["name"].as_str().unwrap_or("").to_lowercase();
+                                    let title = s["name"].as_str().unwrap_or("").to_lowercase();
                                     let artists = s["ar"]
                                         .as_array()
                                         .map(|a| {
