@@ -188,7 +188,7 @@ enum Commands {
         /// 最多播放 N 首，0 为全部
         #[arg(help_heading = "队列", short = 'n', long, default_value_t = 0)]
         limit: u32,
-        /// 初始播放模式 cycle[,shuffle]：cycle=sequential|list-loop|single-loop|heart，第二段 shuffle|no-shuffle（如 list-loop,shuffle）；也接受旧值 shuffle/random-loop。默认顺序播放，播放中 Tab 切循环轴、S 开关随机
+        /// 初始播放模式 cycle[,shuffle] 或 heart:KEY：KEY 为起始曲 id 或只在我喜欢列表内搜索的关键词
         #[arg(help_heading = "队列", short = 'T', long = "mode", value_name = "MODE",
             value_parser = |s: &str| if player::PlayState::parse(s).is_some() {
                 Ok(s.to_string())
@@ -2474,6 +2474,13 @@ async fn run(cli: Cli) -> Result<i32> {
                 })
                 .unwrap_or_default();
             player::set_play_state(init_state);
+            // 心动起始曲 key（m1200：heart:KEY，KEY 只在我喜欢列表内搜索定位；
+            // 与 init_state 同源——-T 优先，其次 config play.mode）
+            let heart_key = mode
+                .as_deref()
+                .map(str::to_string)
+                .or_else(|| config::get("play.mode").ok().flatten())
+                .and_then(|v| player::PlayState::heart_key(&v));
             // 下载目录：-o > config download-dir > 当前目录（--save 与快捷下载共用）
             let out_dir = output
                 .clone()
@@ -2621,6 +2628,59 @@ async fn run(cli: Cli) -> Result<i32> {
             }
             if songs.is_empty() {
                 bail!("没有可播放的曲目");
+            }
+            // 心动模式初始化（m1200）：仅「我喜欢的音乐」可开（官方接口限定）；
+            // pid=歌单 id（intelligence 必选）、seed=heart:KEY 或列表首曲——
+            // 推荐以起始曲为种子做偏向，不随后续当前曲漂移
+            player::set_loves(is_loves_playlist);
+            if init_state.cycle == player::Cycle::Heart && !is_loves_playlist {
+                bail!("心动模式只能在「我喜欢的音乐」歌单开启，当前列表：{desc}");
+            }
+            if is_loves_playlist {
+                let pid = descs
+                    .iter()
+                    .find_map(|d| {
+                        d.strip_prefix("歌单 我喜欢的音乐（")
+                            .and_then(|r| r.strip_suffix('）'))
+                    })
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                // seed：heart:KEY——纯数字当歌 id 直接用；否则关键词只在当前
+                // 我喜欢列表（songs）里按歌名/艺术家匹配，**匹配不到即失败**
+                //（用户明确指定的起始曲不能静默换曲）；无 key 才回退首曲
+                let seed = match heart_key.as_deref() {
+                    None => songs.first().and_then(|s| s["id"].as_u64()).unwrap_or(0),
+                    Some(key) => {
+                        if let Ok(id) = key.parse::<u64>() {
+                            id
+                        } else {
+                            let kl = key.to_lowercase();
+                            songs
+                                .iter()
+                                .find(|s| {
+                                    let title =
+                                        s["name"].as_str().unwrap_or("").to_lowercase();
+                                    let artists = s["ar"]
+                                        .as_array()
+                                        .map(|a| {
+                                            a.iter()
+                                                .filter_map(|x| x["name"].as_str())
+                                                .collect::<Vec<_>>()
+                                                .join(" ")
+                                                .to_lowercase()
+                                        })
+                                        .unwrap_or_default();
+                                    title.contains(&kl) || artists.contains(&kl)
+                                })
+                                .and_then(|s| s["id"].as_u64())
+                                .unwrap_or(0)
+                        }
+                    }
+                };
+                if seed == 0 && init_state.cycle == player::Cycle::Heart {
+                    bail!("心动起始曲获取失败：heart:KEY 未在「我喜欢」中匹配到曲目");
+                }
+                player::set_heart(seed, pid);
             }
             // 随机模式入队洗牌（#26）：mpv shuffle 恒 no，入队序 = mpv 序保持同序；
             // Tab 运行期切随机走 guard ShuffleTail（洗尾部+重建 mpv 尾部）
@@ -5250,34 +5310,36 @@ async fn guard_loop(
         if pos + 3 < count {
             continue; // 距队尾还早
         }
-        // pending 耗尽且漫游开启：拉私人FM补充；未开漫游则继续轮询（快捷下载监听至 mpv 退出）
+        // pending 耗尽：心动直接续入（不依赖 --roam，m1200）；漫游开则拉私人FM；
+        // 都没有则继续轮询（快捷下载监听至 mpv 退出）
         if pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
-            if !roam {
+            if !roam && player::play_state().cycle != player::Cycle::Heart {
                 continue;
             }
-            // 心动模式（#25 批B）：续入数据源换 intelligence（songId=当前曲 id，
-            // 从正在播的曲推荐相似）；拿不到当前曲或失败回退私人FM
-            // 心动：songId=当前曲 id，从正在播的曲推荐相似；拿不到当前曲
-            // 或接口失败/空 → 下方回退私人FM（防接口挂了漫游停摆）
+            // 心动（m1200 重做）：种子=启动时定的起始曲（heart:KEY 或列表首曲，
+            // 不随当前曲漂移）、playlistId=我喜欢歌单 id——旧实现缺 pid 参数
+            // code=-1 后静默回退私人FM，就是「心动像随机」的根因；
+            // 失败打日志重试、不偷换数据源（随机冒充心动=假推荐）
             let mut fm = Vec::new();
             if player::play_state().cycle == player::Cycle::Heart {
-                let cur_id = queue
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(pos as usize)
-                    .map(|(id, _, _)| *id);
-                if let Some(id) = cur_id {
-                    fm = tokio::time::timeout(
+                let seed = player::heart_seed();
+                let pid = player::heart_pid();
+                if seed != 0 && pid != 0 {
+                    match tokio::time::timeout(
                         std::time::Duration::from_secs(10),
-                        ncm.intelligence_songs(id, config::fm_limit()),
+                        ncm.intelligence_songs(seed, pid, config::fm_limit()),
                     )
                     .await
-                    .ok()
-                    .and_then(|r| r.ok())
-                    .unwrap_or_default();
+                    {
+                        Ok(Ok(v)) if !v.is_empty() => fm = v,
+                        Ok(Ok(_)) => log::warn("heart", "intelligence 返回空"),
+                        Ok(Err(e)) => log::warn("heart", &format!("intelligence 失败：{e:#}")),
+                        Err(_) => log::warn("heart", "intelligence 超时 10s"),
+                    }
+                } else {
+                    log::warn("heart", "心动 seed/pid 未初始化，跳过推荐");
                 }
-            }
-            if fm.is_empty() {
+            } else {
                 fm = tokio::time::timeout(
                     std::time::Duration::from_secs(10),
                     ncm.radio_songs(&config::fm_mode(), &config::fm_scene(), config::fm_limit()),

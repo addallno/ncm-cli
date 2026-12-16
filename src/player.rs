@@ -197,6 +197,8 @@ impl PlayState {
     }
     /// 解析 -T/config 值：
     /// - 新格式 `cycle[,shuffle]`，第二段 `shuffle`|`no-shuffle`（最多两段）
+    /// - 心动起始曲 `heart:KEY`（KEY=歌 id 或只在我喜欢列表内搜索的关键词，
+    ///   m1200；KEY 由 `heart_key` 另抽，不进两轴状态）
     /// - 旧六值兼容（0.4.9 及以前）：`shuffle`→(顺序,真)、`random-loop`→(列表循环,真)，
     ///   `sequential`/`list-loop`/`single-loop`/`heart` 走 cycle 解析（shuffle=假）
     ///
@@ -209,7 +211,12 @@ impl PlayState {
             _ => {}
         }
         let mut it = s.split(',').map(str::trim);
-        let cycle = Cycle::parse(it.next()?)?;
+        let first = it.next()?;
+        let cycle = if first.starts_with("heart:") {
+            Cycle::Heart // 心动起始曲 key 段（m1200）
+        } else {
+            Cycle::parse(first)?
+        };
         let shuffle = match it.next() {
             None => false,
             Some("shuffle") => true,
@@ -220,6 +227,15 @@ impl PlayState {
             return None; // 最多两段
         }
         Some(Self::new(cycle, shuffle))
+    }
+    /// 从 -T/config 值抽心动起始曲 key（`heart:KEY[,shuffle]`）；
+    /// 无 KEY（纯 `heart`）返回 None——启动时回退列表首曲
+    pub fn heart_key(s: &str) -> Option<String> {
+        let first = s.split(',').next()?.trim();
+        first
+            .strip_prefix("heart:")
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty())
     }
     /// mpv 三属性（启动参数与运行期 set_property 共用；值 = mpv 认的字面量）
     pub fn props(self) -> [(&'static str, &'static str); 3] {
@@ -241,6 +257,36 @@ impl PlayState {
 /// 当前播放状态：Tab/S（overlay stdin 线程）写、feed/guard 读、启动初始化写
 pub static PLAY_STATE: std::sync::LazyLock<std::sync::RwLock<PlayState>> =
     std::sync::LazyLock::new(|| std::sync::RwLock::new(PlayState::default()));
+
+/// 当前列表是否「我喜欢的音乐」（启动时置位；心动模式仅此列表可开，m1200）
+static IS_LOVES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 心动起始曲 id（启动时按 heart:KEY 或列表首曲定；guard 续入固定用它做种子——
+/// 网易云心动按进入时的起始曲做偏向推荐，不随当前曲漂移，m1200）
+static HEART_SEED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 「我喜欢的音乐」歌单 id（intelligence 接口必选 playlistId，m1200 探针实测）
+static HEART_PID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 置位当前列表是否我喜欢（启动时调用）
+pub fn set_loves(v: bool) {
+    IS_LOVES.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+/// 当前列表是否「我喜欢的音乐」（Tab 切心动前校验用）
+pub fn is_loves() -> bool {
+    IS_LOVES.load(std::sync::atomic::Ordering::Relaxed)
+}
+/// 设置心动种子曲与我喜欢歌单 id（启动时调用）
+pub fn set_heart(seed: u64, pid: u64) {
+    HEART_SEED.store(seed, std::sync::atomic::Ordering::Relaxed);
+    HEART_PID.store(pid, std::sync::atomic::Ordering::Relaxed);
+}
+/// 心动种子曲 id（0=未初始化，guard 据此拒绝推荐）
+pub fn heart_seed() -> u64 {
+    HEART_SEED.load(std::sync::atomic::Ordering::Relaxed)
+}
+/// 我喜欢歌单 id（0=未初始化）
+pub fn heart_pid() -> u64 {
+    HEART_PID.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// 读当前播放状态（锁中毒回退顺序播放）
 pub fn play_state() -> PlayState {
@@ -371,6 +417,11 @@ pub fn spawn_key_reader(
                     // Tab 切循环轴（m1187 拍板）：顺序→列表循环→单曲循环→心动→…
                     let before = play_state();
                     let st = before.next_cycle();
+                    // 心动仅「我喜欢的音乐」可开（m1200：官方接口对其他歌单一律拒绝）
+                    if st.cycle == Cycle::Heart && !is_loves() {
+                        feedback("心动模式仅支持「我喜欢的音乐」歌单");
+                        continue;
+                    }
                     set_play_state(st);
                     apply_play_mode(&sock, st, &mut req_id).await;
                     // shuffle 从「无效/关」→「生效」的边界才洗尾部（mpv shuffle 恒
@@ -1756,6 +1807,36 @@ fn fmt_t(s: f64) -> String {
 #[cfg(all(test, unix))]
 mod tests {
     use super::{current_line, useful_log, Cycle, LyricTrack, PlayState};
+
+    // —— 心动起始曲 key（m1200）——
+    #[test]
+    fn heart_key_parse_and_extract() {
+        // heart:KEY 解析为心动循环轴（KEY 不进两轴状态）
+        assert_eq!(
+            PlayState::parse("heart:12345"),
+            Some(PlayState::new(Cycle::Heart, false))
+        );
+        assert_eq!(
+            PlayState::parse("heart:晴天,shuffle"),
+            Some(PlayState::new(Cycle::Heart, true))
+        );
+        assert_eq!(
+            PlayState::parse("heart:"),
+            Some(PlayState::new(Cycle::Heart, false))
+        ); // 空 KEY 由 heart_key 过滤，启动回退首曲
+           // heart_key 抽取：id/关键词原样、无 KEY/空 KEY 返回 None、与 shuffle 段共存
+        assert_eq!(
+            PlayState::heart_key("heart:12345").as_deref(),
+            Some("12345")
+        );
+        assert_eq!(
+            PlayState::heart_key("heart:晴天,shuffle").as_deref(),
+            Some("晴天")
+        );
+        assert_eq!(PlayState::heart_key("heart:"), None);
+        assert!(PlayState::heart_key("heart").is_none());
+        assert!(PlayState::heart_key("sequential").is_none());
+    }
 
     // —— 两轴播放状态（m1187 拍板）——
     // 解析：旧六值兼容 + 新 cycle[,shuffle] 两段格式

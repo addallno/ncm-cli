@@ -517,21 +517,42 @@ impl Ncm {
     /// 心动模式 `/playmode/intelligence/list`（#25 批B，C12 调查的另一条端点）：
     /// 从 songId 出发推荐相似曲；`type=from` = 按歌推荐。返回结构两层 data
     /// （envelope.data.data）与单层 data 都兼容（接口版本差异，空则回退外层）
-    pub async fn intelligence_songs(&self, song_id: u64, limit: u32) -> Result<Vec<Value>> {
+    /// 心动模式推荐（m1200 探针实测参数）：仅我喜欢歌单可用（官方限定），
+    /// seed=起始曲、playlist_id=我喜欢歌单 id；数据在 data 数组、每项 songInfo 为歌曲对象
+    pub async fn intelligence_songs(
+        &self,
+        song_id: u64,
+        playlist_id: u64,
+        limit: u32,
+    ) -> Result<Vec<Value>> {
         let biz = serde_json::Map::from_iter([
             ("songId".into(), json!(song_id.to_string())),
-            ("limit".into(), json!(limit.to_string())),
-            ("type".into(), json!("from")),
+            ("type".into(), json!("fromPlayOne")),
+            ("playlistId".into(), json!(playlist_id.to_string())),
+            ("startMusicId".into(), json!(song_id.to_string())),
+            ("count".into(), json!(limit.to_string())),
         ]);
         let v = self.post_eapi("/playmode/intelligence/list", biz).await?;
         let code = v["code"].as_i64().unwrap_or(-1);
         if code != 200 {
             anyhow::bail!("心动模式失败 code={code}（需登录：ncm login）");
         }
-        Ok(v["data"]["data"]
+        Ok(v["data"]
             .as_array()
-            .or_else(|| v["data"].as_array())
-            .cloned()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|it| {
+                        let si = &it["songInfo"];
+                        if si.is_object() {
+                            Some(si.clone())
+                        } else if it["id"].is_number() {
+                            Some(it.clone()) // 兼容无 songInfo 包装的直出结构
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            })
             .unwrap_or_default())
     }
 
@@ -821,4 +842,81 @@ fn rank_songs(songs: &mut [Value], keyword: &str) {
             2
         }
     });
+}
+
+#[cfg(test)]
+mod intelligence_probe {
+    use super::*;
+
+    /// 手动探针：验证心动模式接口参数组合（需登录态+网络）：
+    /// cargo test probe_intelligence -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore = "手动探针：心动接口参数验证（需登录态+网络）"]
+    async fn probe_intelligence() {
+        let Some(cookie) = crate::session::load_profile(None) else {
+            eprintln!("无登录态，跳过");
+            return;
+        };
+        let ncm = Ncm::with_cookie(Some(&cookie)).expect("cookie");
+        let Ok(Some((uid, _))) = ncm.whoami().await else {
+            eprintln!("未登录");
+            return;
+        };
+        let Ok(lists) = ncm.user_playlists(uid).await else {
+            eprintln!("歌单拉取失败");
+            return;
+        };
+        let Some(love) = lists
+            .iter()
+            .find(|p| p["name"].as_str() == Some("我喜欢的音乐"))
+        else {
+            eprintln!("无我喜欢的音乐歌单");
+            return;
+        };
+        let love_id = love["id"].as_u64().unwrap();
+        let Ok((songs, _)) = ncm.playlist(love_id, 2).await else {
+            eprintln!("歌单详情失败");
+            return;
+        };
+        let seed = songs[0]["id"].as_u64().unwrap();
+        eprintln!("seed={seed} love_pid={love_id}");
+
+        // A 现状（songId/limit/type=from）
+        match ncm.intelligence_songs(seed, love_id, 10).await {
+            Ok(v) => eprintln!("A 现状: OK {} 首", v.len()),
+            Err(e) => eprintln!("A 现状失败: {e:#}"),
+        }
+        // B ypm 变体（songId/type=fromPlayOne/playlistId/startMusicId/count）
+        let biz_b = serde_json::Map::from_iter([
+            ("songId".into(), json!(seed.to_string())),
+            ("type".into(), json!("fromPlayOne")),
+            ("playlistId".into(), json!(love_id.to_string())),
+            ("startMusicId".into(), json!(seed.to_string())),
+            ("count".into(), json!("10")),
+        ]);
+        match ncm.post_eapi("/playmode/intelligence/list", biz_b).await {
+            Ok(v) => eprintln!(
+                "B ypm变体: code={} msg={} data={} ",
+                v["code"],
+                v["message"],
+                serde_json::to_string(&v["data"]).unwrap_or_default()
+            ),
+            Err(e) => eprintln!("B ypm失败: {e:#}"),
+        }
+        // C 文档变体（id/pid/sid）
+        let biz_c = serde_json::Map::from_iter([
+            ("id".into(), json!(seed.to_string())),
+            ("pid".into(), json!(love_id.to_string())),
+            ("sid".into(), json!(seed.to_string())),
+        ]);
+        match ncm.post_eapi("/playmode/intelligence/list", biz_c).await {
+            Ok(v) => eprintln!(
+                "C id/pid/sid: code={} msg={} data_len={}",
+                v["code"],
+                v["message"],
+                v["data"]["data"].as_array().map(|a| a.len()).unwrap_or(0)
+            ),
+            Err(e) => eprintln!("C 失败: {e:#}"),
+        }
+    }
 }
