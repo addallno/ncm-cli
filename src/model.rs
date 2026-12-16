@@ -192,6 +192,105 @@ fn parse_target(target: &str) -> Result<(&'static str, String, bool)> {
 }
 
 /// 解析目标：ID / 链接 / list.123 → 曲目列表 + 描述
+/// `-n` 段落选举（sed 语义，m1200）：start=0-based 起点、count=长度（None=到末尾）
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RangeSpec {
+    pub start: usize,
+    pub count: Option<usize>,
+}
+
+impl Default for RangeSpec {
+    /// `0`/空 = 全部（-n 旧语义「0 为全部」兼容）
+    fn default() -> Self {
+        Self {
+            start: 0,
+            count: None,
+        }
+    }
+}
+
+impl RangeSpec {
+    /// resolve 阶段需拉取的条数：0=全量（全部/到末尾），否则 start+count
+    pub fn fetch_count(self) -> usize {
+        match self.count {
+            None => 0, // 到末尾：全量拉，本地 skip start
+            Some(c) => self.start + c,
+        }
+    }
+    /// 对完整列表就地截取：先去头 start、再截 count——在原始列表获取之后、
+    /// shuffle 等模式处理之前调用（m1200：先选段再模式化，否则随机无意义）
+    pub fn apply(self, songs: &mut Vec<Value>) {
+        if self.start > 0 {
+            let n = self.start.min(songs.len());
+            songs.drain(..n);
+        }
+        if let Some(c) = self.count {
+            songs.truncate(c);
+        }
+    }
+}
+
+/// 解析 `-n` 值（clap value_parser）：
+/// - `0`/空 → 全部；`N` 或 `-N` → 前 N 首（1-based）
+/// - `A-B` / `A,B` → 第 A 到 B 首（sed 语义，含端）
+/// - `A-` / `A,` → 第 A 首到末尾
+pub fn parse_range(s: &str) -> std::result::Result<RangeSpec, String> {
+    let bad = || format!("无效段落 {s:?}，须为 N / A-B / A,B / A-（如 10、2,30、10-）");
+    let s = s.trim();
+    if s.is_empty() || s == "0" {
+        return Ok(RangeSpec::default());
+    }
+    // 前 N：`-10`（clap `-n -10` 会把 "-10" 当值传入）
+    if let Some(rest) = s.strip_prefix('-') {
+        let n: usize = rest.trim().parse().map_err(|_| bad())?;
+        return if n == 0 {
+            Ok(RangeSpec::default())
+        } else {
+            Ok(RangeSpec {
+                start: 0,
+                count: Some(n),
+            })
+        };
+    }
+    if let Ok(n) = s.parse::<usize>() {
+        return if n == 0 {
+            Ok(RangeSpec::default())
+        } else {
+            Ok(RangeSpec {
+                start: 0,
+                count: Some(n),
+            })
+        };
+    }
+    // A-B / A,B / A- / A,
+    let sep = if s.contains('-') {
+        '-'
+    } else if s.contains(',') {
+        ','
+    } else {
+        return Err(bad());
+    };
+    let (a_s, b_s) = s.split_once(sep).ok_or_else(bad)?;
+    let a: usize = a_s.trim().parse().map_err(|_| bad())?;
+    if a == 0 {
+        return Err("段落从 1 开始（如 1、1,10、10-）".to_string());
+    }
+    if b_s.trim().is_empty() {
+        return Ok(RangeSpec {
+            start: a - 1,
+            count: None,
+        });
+    }
+    let b: usize = b_s.trim().parse().map_err(|_| bad())?;
+    if b < a {
+        return Err(format!("段落终点 {b} 小于起点 {a}"));
+    }
+    Ok(RangeSpec {
+        start: a - 1,
+        count: Some(b - a + 1),
+    })
+}
+
 pub async fn resolve_target(
     ncm: &Ncm,
     target: &str,
@@ -289,5 +388,89 @@ mod sanitize_tests {
     fn sanitize_replaces_illegal_chars() {
         assert_eq!(sanitize("a/b:c*"), "a_b_c_");
         assert_eq!(sanitize("..."), "unknown");
+    }
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// -n 段落选举（m1200 sed 语义）：N/-N 前 N、A-B/A,B 含端段、A-/A, 到末尾
+    #[test]
+    fn parse_range_variants() {
+        let r = parse_range;
+        // 全部
+        assert_eq!(r("0"), Ok(RangeSpec::default()));
+        assert_eq!(r(""), Ok(RangeSpec::default()));
+        // 前 N（含 -N 形态）
+        assert_eq!(
+            r("10"),
+            Ok(RangeSpec {
+                start: 0,
+                count: Some(10)
+            })
+        );
+        assert_eq!(
+            r("-10"),
+            Ok(RangeSpec {
+                start: 0,
+                count: Some(10)
+            })
+        );
+        // 第 A 到 B（- 与 , 两种写法，sed 含端）
+        assert_eq!(
+            r("10-30"),
+            Ok(RangeSpec {
+                start: 9,
+                count: Some(21)
+            })
+        );
+        assert_eq!(
+            r("10,30"),
+            Ok(RangeSpec {
+                start: 9,
+                count: Some(21)
+            })
+        );
+        assert_eq!(
+            r("1,10"),
+            Ok(RangeSpec {
+                start: 0,
+                count: Some(10)
+            })
+        );
+        // 到末尾
+        assert_eq!(
+            r("10-"),
+            Ok(RangeSpec {
+                start: 9,
+                count: None
+            })
+        );
+        assert_eq!(
+            r("10,"),
+            Ok(RangeSpec {
+                start: 9,
+                count: None
+            })
+        );
+        // 非法：0 起点、终点小于起点、乱码
+        assert!(r("0-5").is_err());
+        assert!(r("30-10").is_err());
+        assert!(r("abc").is_err());
+        // fetch_count：全部/到末尾=0（全量拉）、段落=start+count
+        assert_eq!(RangeSpec::default().fetch_count(), 0);
+        assert_eq!(r("10-").unwrap().fetch_count(), 0);
+        assert_eq!(r("10-30").unwrap().fetch_count(), 30);
+        // apply：先去头再截尾
+        let mut v: Vec<Value> = (1..=100).map(|i| json!(i)).collect();
+        r("10-30").unwrap().apply(&mut v);
+        assert_eq!(v.len(), 21);
+        assert_eq!(v[0], json!(10));
+        assert_eq!(v[20], json!(30));
+        let mut v2: Vec<Value> = (1..=5).map(|i| json!(i)).collect();
+        r("10-").unwrap().apply(&mut v2); // 起点超长：截空不 panic
+        assert!(v2.is_empty());
     }
 }

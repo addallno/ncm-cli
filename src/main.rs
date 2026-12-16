@@ -185,9 +185,10 @@ enum Commands {
         /// 从文件读取目标列表，每行一个
         #[arg(short = 'f', long, value_name = "FILE")]
         file: Option<PathBuf>,
-        /// 最多播放 N 首，0 为全部
-        #[arg(help_heading = "队列", short = 'n', long, default_value_t = 0)]
-        limit: u32,
+        /// 段落选举 N 或 A-B：前 N 首、第 A 到 B 首、A- 到末尾，0 全部
+        #[arg(help_heading = "队列", short = 'n', long, default_value = "0",
+            value_parser = model::parse_range, value_name = "RANGE")]
+        limit: model::RangeSpec,
         /// 初始播放模式 cycle[,shuffle] 或 heart:KEY：KEY 为起始曲 id 或只在我喜欢列表内搜索的关键词
         #[arg(help_heading = "队列", short = 'T', long = "mode", value_name = "MODE",
             value_parser = |s: &str| if player::PlayState::parse(s).is_some() {
@@ -2552,11 +2553,16 @@ async fn run(cli: Cli) -> Result<i32> {
                 songs.extend(s);
             }
             // #23/#24：单目标失败记录后继续（仿 run_batch），首个空结果不再整断垮掉；
-            // 纯数字目标 id 查询失败/空 → 降级当关键词搜索（数字歌名场景，有效 id 仍优先）
+            // 纯数字目标 id 查询失败/空 → 降级当关键词搜索（数字歌单场景，有效 id 仍优先）
             let mut target_errs: Vec<String> = Vec::new();
+            // 多源（多 target / --daily / --roam 混编）时 resolve 全量拉——
+            // -n 段落是对拼接后总列表的选举，逐源各截 start+count 会错位（m1200）；
+            // 单源保持 O(start+count) 截 id 优化（大歌单首首开播不吃全量详情）
+            let multi_source = targets.len() + usize::from(daily) + usize::from(roam) > 1;
             for t in &targets {
+                let fetch = if multi_source { 0 } else { limit.fetch_count() };
                 let batch: Vec<Value> = if is_target_like(t) {
-                    let id_res = resolve_target(&ncm, t, false, limit as usize).await;
+                    let id_res = resolve_target(&ncm, t, false, fetch).await;
                     let is_num = !t.is_empty() && t.chars().all(|c| c.is_ascii_digit());
                     match id_res {
                         Ok((found, d)) if !found.is_empty() => {
@@ -2565,7 +2571,11 @@ async fn run(cli: Cli) -> Result<i32> {
                         }
                         other => {
                             if is_num {
-                                let n = if limit > 0 { limit } else { 1 };
+                                let n = if limit.fetch_count() > 0 {
+                                    limit.fetch_count() as u32
+                                } else {
+                                    1
+                                };
                                 match ncm.search(t, n).await {
                                     Ok(f) if !f.is_empty() => {
                                         descs.push(format!("搜索 “{t}”"));
@@ -2588,7 +2598,11 @@ async fn run(cli: Cli) -> Result<i32> {
                         }
                     }
                 } else {
-                    let n = if limit > 0 { limit } else { 1 };
+                    let n = if limit.fetch_count() > 0 {
+                        limit.fetch_count() as u32
+                    } else {
+                        1
+                    };
                     match ncm.search(t, n).await {
                         Ok(found) if !found.is_empty() => {
                             descs.push(format!("搜索 “{t}”"));
@@ -2623,9 +2637,8 @@ async fn run(cli: Cli) -> Result<i32> {
             let desc = descs.join(" + ");
             // 播放「我喜欢的音乐」时切曲行强制隐藏 ♥（整份歌单都是已收藏，无信息量）
             let is_loves_playlist = descs.iter().any(|d| d.starts_with("歌单 我喜欢的音乐（"));
-            if limit > 0 && songs.len() > limit as usize {
-                songs.truncate(limit as usize);
-            }
+            // 段落选举（m1200 sed 语义）：原始列表获取后、模式处理前统一截取
+            limit.apply(&mut songs);
             if songs.is_empty() {
                 bail!("没有可播放的曲目");
             }
@@ -2862,6 +2875,12 @@ async fn run(cli: Cli) -> Result<i32> {
             );
             let last_played = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
             let pending = std::sync::Arc::new(std::sync::Mutex::new(pending));
+            // 心动模式（m1200）：播放流=基于起始曲的推荐流，原列表只做 seed/pool
+            //——启动即清 pending：否则 800+ 首原列表在 pos+8 续取下逐首播完
+            //（推荐要等 pending 空才触发），心动形同顺序播放
+            if init_state.cycle == player::Cycle::Heart {
+                pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            }
 
             // 6) 歌词预取（mpv + unix 下 IPC 底行：有词滚歌词，无词显示歌名占位）
             let want_ipc = !no_lyric && is_mpv && cfg!(unix);
@@ -5330,7 +5349,10 @@ async fn guard_loop(
                     )
                     .await
                     {
-                        Ok(Ok(v)) if !v.is_empty() => fm = v,
+                        Ok(Ok(v)) if !v.is_empty() => {
+                            log::info("heart", &format!("intelligence 推荐 {} 首", v.len()));
+                            fm = v;
+                        }
                         Ok(Ok(_)) => log::warn("heart", "intelligence 返回空"),
                         Ok(Err(e)) => log::warn("heart", &format!("intelligence 失败：{e:#}")),
                         Err(_) => log::warn("heart", "intelligence 超时 10s"),
