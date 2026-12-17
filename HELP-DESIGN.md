@@ -11,7 +11,7 @@
 |---|---|---|
 | 顶层 help | `render_top_help` + `TOP_GROUPS`/`TOP_OPTIONS` | 标题 + 用法行 + 分组平铺（**组名不打印**，只定顺序）+ Options；**无优先级尾行**（m0125 拍板不加） |
 | 子命令 help | `render_sub_help`（about/Usage/Arguments/Subcommands/Options 两列对齐） | 内省 clap doc；global flags 自动追加在专属 flags 之后 |
-| clap 兜底 | `Cli::parse` 原生 | 带值全局 flag 后跟 `--help` 等边角场景（样式为 clap 默认） |
+| clap 错误 | `Cli::try_parse` + `help::report_parse_error` | 解析错误手写中文渲染：短名显示 + 小写占位 + `  err ` 前缀 + 删「For more information」尾行；`Usage:` 行改 `  用法: `；DisplayHelp/DisplayVersion 原样放行 exit 0 |
 
 - 拦截链：`main()` 开头 `help::try_help_intercept()` 先于 `Cli::parse()`；
   命中 `裸调用 / --help / help / <cmd> --help / help <cmd>` 即渲染退出。
@@ -47,3 +47,4 @@
 - [ ] 冒烟五路：裸调用 / `--help` / `help <cmd>` / `<cmd> --help` / `version`（不被拦截）
 - [ ] 管道 `ncm --help | head -3` 无 panic、`grep -c $'\x1b'` 为 0
 - [ ] `-v` 见日志与位置；无 `-v` 一行日志不见（TUI.md 检查清单 75）
+- [ ] 错误路径冒烟：`-T` 缺值 / `-n abc` / 未知参数 → `  err ` 中文、短名（非 `--long`）、无「For more information」

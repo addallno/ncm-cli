@@ -46,13 +46,13 @@ const TOP_GROUPS: &[(&str, &[&str])] = &[
 /// 顶层选项段（手写；子命令摘要从 Cli::command() 内省，不双份维护）。
 const TOP_OPTIONS: &[(&str, &str)] = &[
     ("      --no-color", "禁用彩色输出，NO_COLOR 同效"),
-    ("      --session <FILE>", "pyncm 会话文件，NCM_SESSION 同效"),
+    ("      --session <file>", "pyncm 会话文件，NCM_SESSION 同效"),
     (
-        "      --cookie <STR>",
+        "      --cookie <str>",
         "登录 Cookie 字符串，NCM_COOKIE 同效",
     ),
-    ("      --mirror <URL>", "解锁音源服务地址，none 禁用"),
-    ("  -u, --user <NAME>", "指定 profile 名"),
+    ("      --mirror <url>", "解锁音源服务地址，none 禁用"),
+    ("  -u, --user <name>", "指定 profile 名"),
     ("  -v, --verbose", "详细日志输出到终端"),
     ("  -h, --help", "查看帮助"),
     ("  -V, --version", "显示版本"),
@@ -325,4 +325,257 @@ pub(crate) fn try_help_intercept() -> bool {
         return true;
     }
     false
+}
+
+// ============ clap 解析错误 → 项目风格输出（TODO 109） ============
+// 母版 §5.6：报错里的 flag 与 help 拼写一致、照抄能跑——短名优先（用户输入 `-T`
+// 报错就提 `-T`，不显示长名 `--mode`）；AGENTS 8.3 `  err ` 前缀；母版 §2.2 不教
+// help（删 `For more information, try '--help'.` 尾行）；占位符随 value_name 小写。
+
+/// 解析失败 → 按项目风格打印后退出；help/version 交 clap 原样渲染（exit 0）。
+pub(crate) fn report_parse_error(err: &clap::Error) -> ! {
+    use clap::error::ErrorKind as K;
+    match err.kind() {
+        K::DisplayHelp | K::DisplayVersion | K::DisplayHelpOnMissingArgumentOrSubcommand => {
+            print!("{err}");
+            std::process::exit(0);
+        }
+        _ => {
+            eprintln!("{}", humanize_parse_error(err));
+            std::process::exit(2);
+        }
+    }
+}
+
+/// 剥 ANSI：clap 在 tty 下自带颜色，统一交给项目前缀风格。
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\x1b' {
+            if it.peek() == Some(&'[') {
+                it.next();
+                for c2 in it.by_ref() {
+                    if c2 == 'm' {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// 递归在命令树里按 id 或 long 找 arg（报错 context 给的是 id）。
+fn find_arg<'a>(cmd: &'a Command, key: &str) -> Option<&'a Arg> {
+    let k = key.trim_start_matches("--");
+    cmd.get_arguments()
+        .find(|a| a.get_id() == key || a.get_long() == Some(k))
+        .or_else(|| cmd.get_subcommands().find_map(|s| find_arg(s, key)))
+}
+
+/// 参数展示形态：短名优先（与用户输入一致），取值 flag 补小写占位。
+/// key 可能是 arg id（"mode"）、clap 渲染串（"--mode <mode>"）或用户原始输入（"--moed"）：
+/// 剥出核心 token 查命令树，查得到才重建成短名形态，查不到原样返回（未知参数提示保持输入）。
+fn arg_display(cmd: &Command, key: &str) -> String {
+    let mut parts = key.split_whitespace();
+    let head = parts.next().unwrap_or(key);
+    let rest = parts.collect::<Vec<_>>().join(" "); // 渲染串的占位余部，沿用（防跨子命令找错 arg）
+    let core = head.trim_start_matches("--").trim_start_matches('-');
+    match find_arg(cmd, core) {
+        Some(a) if a.get_short().is_some() || a.get_long().is_some() => {
+            let mut s = match a.get_short() {
+                Some(c) => format!("-{c}"),
+                None => format!("--{core}"),
+            };
+            if !rest.is_empty() {
+                s.push(' ');
+                s.push_str(&rest);
+            } else if a.get_action().takes_values() {
+                // id 形态（无占位余部）：自建小写占位
+                if let Some(v) = a.get_value_names().and_then(|v| v.first()) {
+                    s.push_str(&format!(" <{}>", v.to_ascii_lowercase()));
+                }
+            }
+            s
+        }
+        _ => key.to_string(), // 位置参数或未知输入：context 形态已正确/保持输入原样
+    }
+}
+
+/// 正文里的 `--long` token 换成短名形态（兜底分支用；找得到短名才换）。
+fn shorten_tokens(cmd: &Command, text: &str) -> String {
+    text.split_whitespace()
+        .map(|tok| {
+            let core = tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_');
+            if let Some(long) = core.strip_prefix("--") {
+                if let Some(a) = find_arg(cmd, long) {
+                    if let Some(sc) = a.get_short() {
+                        return tok.replace(core, &format!("-{sc}"));
+                    }
+                }
+            }
+            tok.to_string()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// clap 错误 → `  err ` 中文单行 + 用法行（无教 help 尾行）。
+fn humanize_parse_error(err: &clap::Error) -> String {
+    use clap::error::{ContextKind as C, ContextValue as V, ErrorKind as K};
+    let cmd = Cli::command();
+    let get_str = |k: C| match err.get(k) {
+        Some(V::String(s)) => Some(s.clone()),
+        _ => None,
+    };
+    let get_list = |k: C| match err.get(k) {
+        Some(V::Strings(v)) => v.clone(),
+        Some(V::String(s)) => vec![s.clone()],
+        _ => Vec::new(),
+    };
+
+    let raw = strip_ansi(&err.render().to_string());
+    let first = raw.lines().next().unwrap_or("").trim();
+    let first = first.strip_prefix("error: ").unwrap_or(first);
+    // 取值校验首行形如 `invalid value 'x' for '-T <mode>': <parser 消息>`，取最后一个 `: ` 之后
+    let parser_msg = first.rfind("': ").map(|i| first[i + 3..].to_string());
+
+    let msg = match err.kind() {
+        K::ValueValidation | K::InvalidValue => {
+            let arg = get_str(C::InvalidArg)
+                .map(|a| arg_display(&cmd, &a))
+                .unwrap_or_default();
+            match get_str(C::InvalidValue).filter(|v| !v.is_empty()) {
+                // 有被拒值 = 取值无效（custom parser 消息跟在首行 `': ` 之后）
+                Some(val) => {
+                    let mut m = format!("{arg} 取值无效：{val}");
+                    if let Some(p) = parser_msg.filter(|p| !p.is_empty()) {
+                        m.push_str(&format!("（{p}）"));
+                    }
+                    let vals = get_list(C::ValidValue);
+                    if !vals.is_empty() {
+                        m.push_str(&format!("，可选：{}", vals.join("、")));
+                    }
+                    m
+                }
+                // 无被拒值 = 缺值（clap 4.6 缺值也归 InvalidValue kind）
+                None => {
+                    let mut m = format!("{arg} 缺少取值");
+                    let vals = get_list(C::ValidValue);
+                    if !vals.is_empty() {
+                        m.push_str(&format!("，可选：{}", vals.join("、")));
+                    }
+                    m
+                }
+            }
+        }
+        K::UnknownArgument => {
+            let input = get_str(C::InvalidArg).unwrap_or_default();
+            let mut m = format!("未知参数 {input}");
+            let sug = get_str(C::SuggestedArg).or_else(|| get_str(C::Suggested));
+            if let Some(s) = sug {
+                m.push_str(&format!("，是否想输入 {s}"));
+            }
+            m
+        }
+        K::MissingRequiredArgument => {
+            let args = get_list(C::InvalidArg)
+                .iter()
+                .map(|a| arg_display(&cmd, a))
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("缺少必填参数 {args}")
+        }
+        K::InvalidSubcommand => {
+            let input = get_str(C::InvalidArg).unwrap_or_default();
+            let mut m = format!("未知子命令 {input}");
+            let sug = get_str(C::SuggestedSubcommand).or_else(|| get_str(C::Suggested));
+            if let Some(s) = sug {
+                m.push_str(&format!("，是否想输入 {s}"));
+            }
+            m
+        }
+        _ => shorten_tokens(&cmd, first),
+    };
+
+    // 单行 + 用法行；丢弃 clap 尾行与中间说明（一行一记录）
+    let mut out = format!("  err  {msg}");
+    for line in raw.lines().skip(1) {
+        let t = line.trim();
+        if t.starts_with("For more information") || t.is_empty() {
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("Usage: ") {
+            out.push_str(&format!("\n  用法: {}", shorten_tokens(&cmd, rest)));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod parse_error_tests {
+    use super::*;
+    use crate::Cli;
+    use clap::{CommandFactory, Parser};
+
+    fn humanize(args: &[&str]) -> String {
+        let e = match Cli::try_parse_from(args) {
+            Ok(_) => panic!("应解析失败: {args:?}"),
+            Err(e) => e,
+        };
+        humanize_parse_error(&e)
+    }
+
+    #[test]
+    fn missing_value_uses_short_name() {
+        // 用户输入 -T 缺值，报错须提 -T 而非长名 --mode（母版 §5.6 一致性）
+        let out = humanize(&["ncm", "play", "x", "-T"]);
+        assert!(out.starts_with("  err  -T <mode> 缺少取值"), "实际: {out}");
+        assert!(!out.contains("--mode"), "不应出现长名: {out}");
+        assert!(!out.contains("For more information"), "不教 help: {out}");
+    }
+
+    #[test]
+    fn invalid_range_uses_short_name() {
+        let out = humanize(&["ncm", "play", "x", "-n", "abc"]);
+        assert!(out.contains("-n <range> 取值无效：abc"), "实际: {out}");
+        assert!(out.contains("无效段落"), "保留 parser 消息: {out}");
+    }
+
+    #[test]
+    fn unknown_arg_keeps_input_and_err_prefix() {
+        let out = humanize(&["ncm", "play", "x", "--moed"]);
+        assert!(out.starts_with("  err  未知参数 --moed"), "实际: {out}");
+        assert!(out.contains("  用法: "), "带用法行: {out}");
+    }
+
+    #[test]
+    fn placeholders_all_lowercase() {
+        // 占位符小写硬约束（母版 §2.5 m0108）：命令树全 arg 无 ASCII 大写占位
+        fn check(cmd: &Command, path: &str, bad: &mut Vec<String>) {
+            for a in cmd.get_arguments() {
+                if !a.get_action().takes_values() {
+                    continue; // bool/count flag 不占值位
+                }
+                if let Some(vns) = a.get_value_names() {
+                    for v in vns {
+                        if v.chars().any(|c| c.is_ascii_uppercase()) {
+                            bad.push(format!("{path} arg `{}` 占位 `<{v}>`", a.get_id()));
+                        }
+                    }
+                }
+            }
+            for sub in cmd.get_subcommands() {
+                check(sub, &format!("{path} {}", sub.get_name()), bad);
+            }
+        }
+        let mut bad = Vec::new();
+        check(&Cli::command(), "ncm", &mut bad);
+        assert!(bad.is_empty(), "占位含大写：\n{}", bad.join("\n"));
+        // 子命令占位（usage 里的 <COMMAND> 等）
+        assert_eq!(Cli::command().get_subcommand_value_name(), Some("command"));
+    }
 }

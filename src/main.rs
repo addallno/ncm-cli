@@ -32,23 +32,24 @@ use model::{first_artist, hms, resolve_list, resolve_target, sanitize, Track};
     name = "ncm",
     version,
     about = "ncm — 网易云音乐搜索/下载/歌词工具",
-    long_about = None
+    long_about = None,
+    subcommand_value_name = "command"
 )]
 pub(crate) struct Cli {
     /// 禁用彩色输出，NO_COLOR 同效
     #[arg(long, global = true)]
     no_color: bool,
     /// pyncm 会话文件，NCM_SESSION 同效
-    #[arg(long, global = true, value_name = "FILE")]
+    #[arg(long, global = true, value_name = "file")]
     session: Option<PathBuf>,
     /// 登录 Cookie 字符串，NCM_COOKIE 同效
-    #[arg(long, global = true, value_name = "STR")]
+    #[arg(long, global = true, value_name = "str")]
     cookie: Option<String>,
     /// 解锁音源服务地址，NCM_MIRROR 同效，none 禁用
-    #[arg(long, global = true, value_name = "URL")]
+    #[arg(long, global = true, value_name = "url")]
     mirror: Option<String>,
     /// 指定 profile 名，优先级高于板块绑定
-    #[arg(short = 'u', long = "user", global = true, value_name = "NAME")]
+    #[arg(short = 'u', long = "user", global = true, value_name = "name")]
     user: Option<String>,
     /// 详细日志输出到终端，日志位置仅此模式打印
     #[arg(short = 'v', long = "verbose", global = true)]
@@ -78,7 +79,7 @@ enum Commands {
         #[arg(required = true, value_name = "关键词")]
         keyword: Vec<String>,
         /// 搜索类型，逗号分隔，数字或别名
-        #[arg(
+        #[arg(value_name = "types", 
             short = 't',
             long = "type",
             value_delimiter = ',',
@@ -88,7 +89,7 @@ enum Commands {
         )]
         types: Vec<u32>,
         /// 输出总条数，0 为全部
-        #[arg(short = 'n', long, default_value_t = 10)]
+        #[arg(value_name = "n", short = 'n', long, default_value_t = 10)]
         limit: u32,
         #[command(flatten)]
         opts: ViewArgs,
@@ -107,6 +108,7 @@ enum Commands {
     },
     /// 管理我的歌单
     #[command(visible_alias = "pl")]
+    #[command(subcommand_value_name = "command")]
     Playlist {
         #[command(subcommand)]
         action: Option<PlaylistAction>,
@@ -124,6 +126,7 @@ enum Commands {
     Recommend {
         /// 推荐位，逗号分隔：daily 每日推荐 / toplist 榜单 / fm 私人FM / radar 私人雷达
         #[arg(
+            value_name = "types",
             short = 't',
             long = "type",
             value_delimiter = ',',
@@ -131,7 +134,7 @@ enum Commands {
         )]
         types: Vec<crate::RecKind>,
         /// 输出总条数，0 为全部
-        #[arg(short = 'n', long, default_value_t = 10)]
+        #[arg(value_name = "n", short = 'n', long, default_value_t = 10)]
         limit: u32,
         #[command(flatten)]
         opts: ViewArgs,
@@ -139,10 +142,10 @@ enum Commands {
     /// 管理登录凭据
     Login {
         /// pyncm 会话文件，与 --cookie 二选一
-        #[arg(long, value_name = "FILE")]
+        #[arg(long, value_name = "file")]
         session: Option<PathBuf>,
         /// Cookie 字符串，如 "MUSIC_U=xxx; __csrf=yyy"
-        #[arg(long, value_name = "STR")]
+        #[arg(long, value_name = "str")]
         cookie: Option<String>,
         /// 登出：删除已保存的凭据
         #[arg(long)]
@@ -152,11 +155,13 @@ enum Commands {
         profile: Option<String>,
     },
     /// 持久化配置
+    #[command(subcommand_value_name = "command")]
     Config {
         #[command(subcommand)]
         action: ConfigAction,
     },
     /// 查询歌曲歌单歌词评论
+    #[command(subcommand_value_name = "command")]
     Info {
         #[command(subcommand)]
         action: InfoAction,
@@ -164,6 +169,7 @@ enum Commands {
     /// 生成 shell 自动补全脚本
     Completions {
         /// 目标 shell
+        #[arg(value_name = "shell")]
         shell: clap_complete::Shell,
     },
     /// 显示版本号
@@ -183,14 +189,14 @@ enum Commands {
         #[arg(help_heading = "队列", long)]
         daily: bool,
         /// 从文件读取目标列表，每行一个
-        #[arg(short = 'f', long, value_name = "FILE")]
+        #[arg(short = 'f', long, value_name = "file")]
         file: Option<PathBuf>,
         /// 段落选举 N 或 A-B：前 N 首、第 A 到 B 首、A- 到末尾，0 全部
         #[arg(help_heading = "队列", short = 'n', long, default_value = "0",
-            value_parser = model::parse_range, value_name = "RANGE")]
+            value_parser = model::parse_range, value_name = "range")]
         limit: model::RangeSpec,
         /// 初始播放模式 cycle[,shuffle] 或 heart:KEY：KEY 为起始曲 id 或只在我喜欢列表内搜索的关键词
-        #[arg(help_heading = "队列", short = 'T', long = "mode", value_name = "MODE",
+        #[arg(help_heading = "队列", short = 'T', long = "mode", value_name = "mode",
             value_parser = |s: &str| if player::PlayState::parse(s).is_some() {
                 Ok(s.to_string())
             } else {
@@ -198,10 +204,10 @@ enum Commands {
             })]
         mode: Option<String>,
         /// 指定播放器程序，探测 NCM_PLAYER、mpv、ffplay
-        #[arg(help_heading = "播放器", long, value_name = "CMD")]
+        #[arg(help_heading = "播放器", long, value_name = "cmd")]
         player: Option<String>,
         /// 音质，取值 lossless、standard、exhigh、hires
-        #[arg(help_heading = "播放器", long, value_parser = ["lossless", "standard", "exhigh", "hires"])]
+        #[arg(value_name = "quality", help_heading = "播放器", long, value_parser = ["lossless", "standard", "exhigh", "hires"])]
         quality: Option<String>,
         /// 只输出播放队列 JSON，不调用播放器
         #[arg(help_heading = "输出与保存", long)]
@@ -219,7 +225,7 @@ enum Commands {
         #[arg(help_heading = "队列", long)]
         roam: bool,
         /// 透传给播放器的参数，经 -- 分隔置于最后
-        #[arg(help_heading = "播放器", last = true, value_name = "ARGS")]
+        #[arg(help_heading = "播放器", last = true, value_name = "args")]
         player_args: Vec<std::ffi::OsString>,
     },
 }
@@ -242,7 +248,7 @@ enum InfoAction {
         #[arg(value_name = "id|link")]
         target: String,
         /// 只列出前 N 首，0 为全部
-        #[arg(short = 'n', long, default_value_t = 0)]
+        #[arg(value_name = "n", short = 'n', long, default_value_t = 0)]
         limit: u32,
         #[command(flatten)]
         opts: ViewArgs,
@@ -253,7 +259,7 @@ enum InfoAction {
         #[arg(value_name = "id|link")]
         target: String,
         /// 只列出前 N 首，0 为全部
-        #[arg(short = 'n', long, default_value_t = 0)]
+        #[arg(value_name = "n", short = 'n', long, default_value_t = 0)]
         limit: u32,
         #[command(flatten)]
         opts: ViewArgs,
@@ -264,7 +270,7 @@ enum InfoAction {
         #[arg(value_name = "id|link")]
         target: String,
         /// 只列出前 N 首，0 为全部
-        #[arg(short = 'n', long, default_value_t = 0)]
+        #[arg(value_name = "n", short = 'n', long, default_value_t = 0)]
         limit: u32,
         #[command(flatten)]
         opts: ViewArgs,
@@ -281,7 +287,7 @@ enum InfoAction {
         #[arg(value_name = "id|link")]
         target: String,
         /// 显示前 N 条热门评论
-        #[arg(short = 'n', long, default_value_t = 10)]
+        #[arg(value_name = "n", short = 'n', long, default_value_t = 10)]
         limit: u32,
         #[command(flatten)]
         opts: ViewArgs,
@@ -292,7 +298,7 @@ enum InfoAction {
         #[arg(value_name = "id")]
         id: u64,
         /// 清晰度：240/480/720/1080
-        #[arg(long, default_value_t = 1080, value_parser = clap::builder::TypedValueParser::map(clap::builder::PossibleValuesParser::new(["240", "480", "720", "1080"]), |s: String| s.parse::<u32>().unwrap()))]
+        #[arg(long, default_value_t = 1080, value_name = "res", value_parser = clap::builder::TypedValueParser::map(clap::builder::PossibleValuesParser::new(["240", "480", "720", "1080"]), |s: String| s.parse::<u32>().unwrap()))]
         res: u32,
         /// 用 mpv 播放该 MV
         #[arg(long)]
@@ -304,10 +310,10 @@ enum InfoAction {
     /// 列出云盘歌曲
     Cloud {
         /// 最多条数
-        #[arg(short = 'n', long, default_value_t = 30)]
+        #[arg(value_name = "n", short = 'n', long, default_value_t = 30)]
         limit: u32,
         /// 翻页偏移
-        #[arg(long, default_value_t = 0)]
+        #[arg(long, default_value_t = 0, value_name = "offset")]
         offset: u32,
         #[command(flatten)]
         opts: ViewArgs,
@@ -316,6 +322,7 @@ enum InfoAction {
     Subs {
         /// 类型，逗号分隔：album 专辑 / artist 歌手
         #[arg(
+            value_name = "types",
             short = 't',
             long = "type",
             value_delimiter = ',',
@@ -323,7 +330,7 @@ enum InfoAction {
         )]
         types: Vec<String>,
         /// 每类最多条数
-        #[arg(short = 'n', long, default_value_t = 30)]
+        #[arg(value_name = "n", short = 'n', long, default_value_t = 30)]
         limit: u32,
         #[command(flatten)]
         opts: ViewArgs,
@@ -335,13 +342,16 @@ enum ConfigAction {
     /// 写入配置项
     Set {
         /// 配置键名
+        #[arg(value_name = "key")]
         key: String,
         /// 配置值
+        #[arg(value_name = "value")]
         value: String,
     },
     /// 读取单个配置项
     Get {
         /// 配置键
+        #[arg(value_name = "key")]
         key: String,
     },
     /// 列出全部已配置项
@@ -349,6 +359,7 @@ enum ConfigAction {
     /// 删除配置项
     Unset {
         /// 配置键
+        #[arg(value_name = "key")]
         key: String,
     },
 }
@@ -359,7 +370,7 @@ enum PlaylistAction {
     /// 列出我的歌单
     List {
         /// 最多显示数量，0 为全部
-        #[arg(short = 'n', long, default_value_t = 50)]
+        #[arg(value_name = "n", short = 'n', long, default_value_t = 50)]
         limit: u32,
         #[command(flatten)]
         opts: ViewArgs,
@@ -367,11 +378,13 @@ enum PlaylistAction {
     /// 新建歌单
     Create {
         /// 歌单名
+        #[arg(value_name = "名称")]
         name: String,
     },
     /// 删除歌单，含全部歌曲不可恢复
     Delete {
         /// 歌单名或 ID，默认我喜欢的音乐
+        #[arg(value_name = "名或id")]
         target: Option<String>,
         /// 跳过确认直接删除
         #[arg(long)]
@@ -383,7 +396,7 @@ enum PlaylistAction {
         #[arg(value_name = "新名")]
         name: String,
         /// 歌单名或 ID，默认我喜欢的音乐
-        #[arg(value_name = "名或ID")]
+        #[arg(value_name = "名或id")]
         target: Option<String>,
     },
     /// 添加歌曲到歌单
@@ -392,7 +405,7 @@ enum PlaylistAction {
         #[arg(value_name = "id|link")]
         ids: Vec<String>,
         /// 目标歌单名或 ID，默认我喜欢的音乐
-        #[arg(short = 'p', long = "playlist", value_name = "名或ID")]
+        #[arg(short = 'p', long = "playlist", value_name = "名或id")]
         playlist: Option<String>,
     },
     /// 从歌单移除歌曲
@@ -401,7 +414,7 @@ enum PlaylistAction {
         #[arg(value_name = "id")]
         ids: Vec<u64>,
         /// 目标歌单名或 ID，默认我喜欢的音乐
-        #[arg(short = 'p', long = "playlist", value_name = "名或ID")]
+        #[arg(short = 'p', long = "playlist", value_name = "名或id")]
         playlist: Option<String>,
     },
 }
@@ -420,7 +433,13 @@ struct ViewArgs {
 #[derive(Args, Clone)]
 struct DownloadArgs {
     /// 关键词候选取前 N 首，TTY 可交互选择
-    #[arg(help_heading = "选择", short = 'n', long, default_value_t = 10)]
+    #[arg(
+        value_name = "n",
+        help_heading = "选择",
+        short = 'n',
+        long,
+        default_value_t = 10
+    )]
     limit: u32,
     /// 音频输出目录，未指定取 config download-dir
     #[arg(help_heading = "输出", short = 'o', long, value_name = "目录")]
@@ -429,7 +448,7 @@ struct DownloadArgs {
     #[arg(help_heading = "歌词", long = "lrc-dir", value_name = "目录")]
     lrc_dir: Vec<PathBuf>,
     /// 要下载的歌词类型，逗号分隔
-    #[arg(help_heading = "歌词", long, default_value = LRC_DEFAULT)]
+    #[arg(value_name = "lrcs", help_heading = "歌词", long, default_value = LRC_DEFAULT)]
     lrcs: String,
     /// 不下载任何歌词
     #[arg(help_heading = "歌词", long = "no-lrc")]
@@ -438,7 +457,7 @@ struct DownloadArgs {
     #[arg(help_heading = "歌词", long = "only-lrc", alias = "lyric-only")]
     only_lrc: bool,
     /// 音质，取值 standard、exhigh、lossless、hires
-    #[arg(help_heading = "输出", long)]
+    #[arg(value_name = "quality", help_heading = "输出", long)]
     quality: Option<String>,
     /// 静默：隐藏进度动画与过程输出，仅保留结果
     #[arg(help_heading = "执行", short = 'q', long)]
@@ -448,6 +467,7 @@ struct DownloadArgs {
     dry_run: bool,
     /// 文件名模板
     #[arg(
+        value_name = "template",
         help_heading = "输出",
         short = 't',
         long,
@@ -471,10 +491,10 @@ struct DownloadArgs {
     #[arg(long)]
     json: bool,
     /// 按编号选择要下载的项：1,3、5-8、1-、all
-    #[arg(help_heading = "选择", short = 'd', long)]
+    #[arg(value_name = "n", help_heading = "选择", short = 'd', long)]
     download: Option<String>,
     /// 并发下载数，未指定回退 config download.jobs
-    #[arg(help_heading = "执行", short = 'j', long, value_parser = clap::value_parser!(u32).range(1..=16))]
+    #[arg(value_name = "jobs", help_heading = "执行", short = 'j', long, value_parser = clap::value_parser!(u32).range(1..=16))]
     jobs: Option<u32>,
     /// 多条目下载时跳过 y/N 确认
     #[arg(help_heading = "执行", short = 'y', long)]
@@ -1896,7 +1916,11 @@ async fn main() {
     if help::try_help_intercept() {
         return;
     }
-    let cli = Cli::parse();
+    // 解析失败走项目风格报错（短名形态 + err 前缀 + 不教 help，TODO 109）
+    let cli = match Cli::try_parse() {
+        Ok(c) => c,
+        Err(e) => help::report_parse_error(&e),
+    };
     if cli.verbose {
         log::set_console(true); // -v：日志 stderr 镜像 + 打印日志产出位置
     }
