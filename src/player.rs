@@ -248,6 +248,9 @@ impl PlayState {
         let (lp, lf) = match self.cycle {
             Cycle::ListLoop => ("inf", "no"),
             Cycle::SingleLoop => ("no", "inf"),
+            // 随机（顺序+shuffle）同样回卷：否则队尾即 mpv 退出、ncm 跟退，
+            // 用户开随机期望无限播（m1217 退出审计 S3「随机播几十首莫名退出」）
+            Cycle::Sequential if self.effective_shuffle() => ("inf", "no"),
             Cycle::Sequential | Cycle::Heart => ("no", "no"),
         };
         [("shuffle", "no"), ("loop-playlist", lp), ("loop-file", lf)]
@@ -1944,6 +1947,12 @@ mod tests {
         assert_eq!(
             p(PlayState::new(Cycle::Heart, true)),
             ("no".into(), "no".into(), "no".into())
+        );
+        // 随机（顺序+shuffle）回卷（m1217 退出审计 S3）：随机播到尾
+        // 不再退出而是回卷续播，loop-playlist 下发 inf
+        assert_eq!(
+            p(PlayState::new(Cycle::Sequential, true)),
+            ("inf".into(), "no".into(), "no".into())
         );
     }
 

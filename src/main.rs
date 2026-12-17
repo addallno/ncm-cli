@@ -1925,6 +1925,14 @@ async fn main() {
         log::set_console(true); // -v：日志 stderr 镜像 + 打印日志产出位置
     }
     log::init(); // 运行日志尽早打开：后续所有 toast/对账/IPC 事件都入 ncm.run.log
+                 // panic 落日志（m1217 退出审计 S6/E13）：无 hook 时 panic 只往终端挤行、
+                 // run.log 永远查无对证；先记日志再走默认 hook 打印（raw 模式下打印可能
+                 // 被挤行遮住，以日志为准）
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        log::error("panic", &format!("{info}"));
+        prev_hook(info);
+    }));
     let code = match run(cli).await {
         Ok(c) => c,
         Err(e) => {
@@ -3114,6 +3122,10 @@ async fn run(cli: Cli) -> Result<i32> {
                 args.push("--network-timeout=10".to_string());
                 // 预开播放列表下一条：按 > 跳过时新曲已就绪，无需等冷加载缓冲
                 args.push("--prefetch-playlist=yes".to_string());
+                // demuxer 缓存上限：默认 ~150MiB 且随播放列表只增不减（长跑
+                // 内存审计 111 头号元凶），压到 64MiB——预取两三首足够，
+                // 长跑 RSS 不再随已播曲数阶梯上涨
+                args.push("--demuxer-max-bytes=64MiB".to_string());
             }
             // 守护任务：续取/漫游 + 快捷下载消费（都需要 IPC socket）
             #[cfg(unix)]
@@ -3510,6 +3522,11 @@ async fn run(cli: Cli) -> Result<i32> {
             #[cfg(unix)]
             if let Some(h) = overlay.take() {
                 h.abort();
+                // 等 task 真正退出（m1217 退出审计 S2）：abort 是异步的，
+                // 不等 AliveGuard::drop 卸 sink，下方收尾行会写进 sink 槽
+                // 而已死的 overlay 永不重画——「播放完毕」整行凭空丢失，
+                // 表现为「不带任何报错退出」
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(500), h).await;
             }
             #[cfg(not(unix))]
             let _ = &overlay;
@@ -3523,6 +3540,18 @@ async fn run(cli: Cli) -> Result<i32> {
             if !failed.is_empty() {
                 ui::info(&format!("（{} 首未播放，见上方跳过提示）", failed.len()));
             }
+            // 收尾收据入日志（m1217 退出审计：收尾段原本零 log 调用，
+            // 「莫名退出」在 run.log 查无对证——此行 + panic hook + RSS 心跳
+            // 可一次性分清 S1-S8）
+            log::info(
+                "play",
+                &format!(
+                    "收尾 status={status:?} failed={} n_play={} overlay_active={}",
+                    failed.len(),
+                    n_play,
+                    had_overlay
+                ),
+            );
             ui::ok(&format!(
                 "播放完毕 · {} 首",
                 n_play + fed.load(std::sync::atomic::Ordering::Relaxed)
@@ -4249,7 +4278,12 @@ async fn fetch_urls(
 /// 每首 4s 超时：单首接口卡住不能拖住整个开播链（歌词是锦上添花，慢就先空着）
 async fn fetch_lyrics(ncm: &Ncm, ids: &[u64]) -> Vec<Option<Vec<(f64, String)>>> {
     use futures_util::future::join_all;
+    // 信号量限 16（m1217 内存审计 111：join_all 无上限 → 千首千连接
+    // 瞬时数十 MB 峰值；与 fetch_urls 同限，歌词是 IO 型等待不吃 CPU）
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(16));
+    let sem = &sem;
     join_all(ids.iter().map(|&id| async move {
+        let _permit = sem.acquire().await.expect("信号量未关闭");
         let v = tokio::time::timeout(std::time::Duration::from_secs(4), ncm.lyric(id))
             .await
             .ok()?
@@ -4315,6 +4349,12 @@ fn dispatch_quick_reqs(
     quick: &std::sync::Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     liked: &player::SharedLiked,
 ) {
+    // 清已结束任务句柄（m1217 内存审计 111 B1：此 Vec 只 push，长跑数千
+    // JoinHandle 堆积；is_finished 的已结束句柄立即释放，retain 成本 O(n)）
+    quick
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|h| !h.is_finished());
     let reqs: Vec<(player::Quick, u64, String)> = {
         let mut g = player::QUICK_REQS.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *g)
@@ -5107,6 +5147,15 @@ async fn guard_loop(
             && last_back.elapsed() >= std::time::Duration::from_secs(60)
         {
             last_back = tokio::time::Instant::now();
+            // RSS 心跳（m1217 内存审计 111 取证）：随 60s 保鲜周期记一次
+            // VmRSS，长跑曲线直接从 run.log 画，OOM 前兆一目了然
+            if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+                let rss = status
+                    .lines()
+                    .find(|l| l.starts_with("VmRSS:"))
+                    .unwrap_or("VmRSS: ?");
+                log::info("mem", rss);
+            }
             let cur = pos as usize;
             let lo = cur.saturating_sub(5);
             let hi = (cur + 6).min(count as usize); // [cur-5, cur+5]，上界含 cur+5
@@ -5115,8 +5164,11 @@ async fn guard_loop(
                                                     // mpv 整表 broken 退出、ncm 跟退。提前把头部 [0,6) 刷鲜：最后一首
                                                     // 时长 3-4min > 60s 刷新周期，来得及在回卷前完成
                                                     // 回卷预热条件 = 循环轴在列表循环（含随机循环=列表循环+随机；#31）
-            let near_end =
-                player::play_state().cycle == player::Cycle::ListLoop && cur + 6 >= count as usize;
+                                                    // 或随机生效（顺序+shuffle）——m1217 起随机也回卷（S3），头部
+                                                    // 同样要提前刷鲜，否则回卷瞬间 403 逐项跳过
+            let st = player::play_state();
+            let near_end = (st.cycle == player::Cycle::ListLoop || st.effective_shuffle())
+                && cur + 6 >= count as usize;
             let snapshot: Vec<(u64, usize, PlaySrc)> = {
                 let q = queue.read().unwrap_or_else(|e| e.into_inner());
                 let s = srcs.read().unwrap_or_else(|e| e.into_inner());
@@ -5362,38 +5414,101 @@ async fn guard_loop(
             // 不随当前曲漂移）、playlistId=我喜欢歌单 id——旧实现缺 pid 参数
             // code=-1 后静默回退私人FM，就是「心动像随机」的根因；
             // 失败打日志重试、不偷换数据源（随机冒充心动=假推荐）
-            let mut fm = Vec::new();
+            // 心动专用续入（m1312）：拉大池本地游标消费——count 修复后接口
+            // 按 limit 返回，固定种子小池会轮轮撞同一批 → dup 降级重复灌入；
+            // 每轮只取 fm_limit 首新的，整批全重复=该种子池耗尽 → 滚到当前曲
+            // 做新种子重拉（偏向仍由启动种子主导，滚动只是续命不改拍板语义）
             if player::play_state().cycle == player::Cycle::Heart {
-                let seed = player::heart_seed();
+                let base_seed = player::heart_seed();
                 let pid = player::heart_pid();
-                if seed != 0 && pid != 0 {
-                    match tokio::time::timeout(
+                if base_seed == 0 || pid == 0 {
+                    log::warn("heart", "心动 seed/pid 未初始化，跳过推荐");
+                    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                    continue;
+                }
+                let pool = config::fm_limit().max(3) * 10;
+                let take_max = config::fm_limit().max(1) as usize;
+                let mut roll = 0u64;
+                let mut added = 0usize;
+                for _round in 0..3 {
+                    let seed = if roll != 0 { roll } else { base_seed };
+                    let got = match tokio::time::timeout(
                         std::time::Duration::from_secs(10),
-                        ncm.intelligence_songs(seed, pid, config::fm_limit()),
+                        ncm.intelligence_songs(seed, pid, pool),
                     )
                     .await
                     {
                         Ok(Ok(v)) if !v.is_empty() => {
-                            log::info("heart", &format!("intelligence 推荐 {} 首", v.len()));
-                            fm = v;
+                            log::info(
+                                "heart",
+                                &format!(
+                                    "intelligence {} 首（seed={seed}{}）",
+                                    v.len(),
+                                    if roll != 0 { " 滚动" } else { "" }
+                                ),
+                            );
+                            v
                         }
-                        Ok(Ok(_)) => log::warn("heart", "intelligence 返回空"),
-                        Ok(Err(e)) => log::warn("heart", &format!("intelligence 失败：{e:#}")),
-                        Err(_) => log::warn("heart", "intelligence 超时 10s"),
+                        Ok(Ok(_)) => {
+                            log::warn("heart", "intelligence 返回空");
+                            Vec::new()
+                        }
+                        Ok(Err(e)) => {
+                            log::warn("heart", &format!("intelligence 失败：{e:#}"));
+                            Vec::new()
+                        }
+                        Err(_) => {
+                            log::warn("heart", "intelligence 超时 10s");
+                            Vec::new()
+                        }
+                    };
+                    if got.is_empty() {
+                        break;
                     }
-                } else {
-                    log::warn("heart", "心动 seed/pid 未初始化，跳过推荐");
+                    for song in &got {
+                        if added >= take_max {
+                            break; // 每轮续入上限 = fm_limit（防灌爆 pending）
+                        }
+                        let t = Track::from_json(song);
+                        if seen.insert(t.id) {
+                            pending.lock().unwrap_or_else(|e| e.into_inner()).push_back(
+                                PendingItem {
+                                    label: format!("{} - {}", t.title, t.artists),
+                                    src: PlaySrc::Url(String::new()),
+                                    track: t,
+                                },
+                            );
+                            added += 1;
+                        }
+                    }
+                    if added >= take_max {
+                        break;
+                    }
+                    // 整批与已入队重复：该种子的池已耗尽，滚到当前曲重拉
+                    let cur = {
+                        let q = queue.read().unwrap_or_else(|e| e.into_inner());
+                        q.get(pos as usize).map(|(id, _, _)| *id).unwrap_or(0)
+                    };
+                    if cur == 0 || cur == seed {
+                        break; // 拿不到新种子：等下轮再试
+                    }
+                    roll = cur;
                 }
-            } else {
-                fm = tokio::time::timeout(
-                    std::time::Duration::from_secs(10),
-                    ncm.radio_songs(&config::fm_mode(), &config::fm_scene(), config::fm_limit()),
-                )
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-                .unwrap_or_default(); // 超时/错误按空批处理（下轮重试，防 guard 冻结）
+                if added == 0 {
+                    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                }
+                dup_streak = 0; // 心动走上面的滚种子，不落 FM 的降级路径
+                continue;
             }
+            // —— 以下仅漫游私人FM（非心动）——
+            let fm = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                ncm.radio_songs(&config::fm_mode(), &config::fm_scene(), config::fm_limit()),
+            )
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or_default(); // 超时/错误按空批处理（下轮重试，防 guard 冻结）
             if fm.is_empty() {
                 tokio::time::sleep(std::time::Duration::from_secs(10)).await;
                 continue;

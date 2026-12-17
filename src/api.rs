@@ -530,14 +530,16 @@ impl Ncm {
             ("type".into(), json!("fromPlayOne")),
             ("playlistId".into(), json!(playlist_id.to_string())),
             ("startMusicId".into(), json!(song_id.to_string())),
-            ("count".into(), json!(limit.to_string())),
+            // count 必须是数字：字符串 "3" 被服务端忽略 → 返回全池 ~149 首、
+            // fm_limit 形同虚设（m1312 实测 + ypm 实现 count:100 为数字）
+            ("count".into(), json!(limit)),
         ]);
         let v = self.post_eapi("/playmode/intelligence/list", biz).await?;
         let code = v["code"].as_i64().unwrap_or(-1);
         if code != 200 {
             anyhow::bail!("心动模式失败 code={code}（需登录：ncm login）");
         }
-        Ok(v["data"]
+        let mut out: Vec<Value> = v["data"]
             .as_array()
             .map(|arr| {
                 arr.iter()
@@ -553,7 +555,10 @@ impl Ncm {
                     })
                     .collect()
             })
-            .unwrap_or_default())
+            .unwrap_or_default();
+        // 本地截断防御：接口万一仍返回全池，续入量也以 limit 为上限
+        out.truncate(limit as usize);
+        Ok(out)
     }
 
     /// 歌曲评论（明文读接口，可匿名）；返回 (热门评论列表, 总数)
@@ -917,6 +922,135 @@ mod intelligence_probe {
                 v["data"]["data"].as_array().map(|a| a.len()).unwrap_or(0)
             ),
             Err(e) => eprintln!("C 失败: {e:#}"),
+        }
+    }
+
+    /// A/B 相关性探针（m1312「心动推荐与种子无关」）：
+    /// ①两个反差 seed 各拉一次——返回高度重合=seed 无效实锤；
+    /// ②D/E 单变 songId / startMusicId——定位哪个字段才是真种子。
+    /// cargo test probe_intelligence_ab -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore = "手动探针：心动 seed 相关性（需登录态+网络）"]
+    async fn probe_intelligence_ab() {
+        let Some(cookie) = crate::session::load_profile(None) else {
+            eprintln!("无登录态，跳过");
+            return;
+        };
+        let ncm = Ncm::with_cookie(Some(&cookie)).expect("cookie");
+        let Ok(Some((uid, _))) = ncm.whoami().await else {
+            eprintln!("未登录");
+            return;
+        };
+        let Ok(lists) = ncm.user_playlists(uid).await else {
+            eprintln!("歌单拉取失败");
+            return;
+        };
+        let Some(love) = lists
+            .iter()
+            .find(|p| p["name"].as_str() == Some("我喜欢的音乐"))
+        else {
+            eprintln!("无我喜欢的音乐歌单");
+            return;
+        };
+        let love_id = love["id"].as_u64().unwrap();
+        let Ok((songs, _)) = ncm.playlist(love_id, 300).await else {
+            eprintln!("歌单详情失败");
+            return;
+        };
+        if songs.len() < 150 {
+            eprintln!("歌单不足 150 首，跳过");
+            return;
+        }
+        let (s1, n1) = (songs[0]["id"].as_u64().unwrap(), songs[0]["name"].clone());
+        let (s2, n2) = (
+            songs[150]["id"].as_u64().unwrap(),
+            songs[150]["name"].clone(),
+        );
+        eprintln!("seed1={s1} 《{n1}》  seed2={s2} 《{n2}》");
+
+        let show = |tag: &str, g: &[Value]| {
+            let ids: std::collections::HashSet<u64> =
+                g.iter().filter_map(|s| s["id"].as_u64()).collect();
+            eprintln!("--- {tag}（{} 首）---", g.len());
+            for s in g.iter().take(15) {
+                eprintln!(
+                    "  {} - {}",
+                    s["name"].as_str().unwrap_or("?"),
+                    s["artists"]
+                        .as_array()
+                        .and_then(|a| a[0]["name"].as_str())
+                        .or_else(|| s["ar"].as_array().and_then(|a| a[0]["name"].as_str()))
+                        .unwrap_or("?")
+                );
+            }
+            ids
+        };
+        let g1 = ncm
+            .intelligence_songs(s1, love_id, 15)
+            .await
+            .unwrap_or_default();
+        let g2 = ncm
+            .intelligence_songs(s2, love_id, 15)
+            .await
+            .unwrap_or_default();
+        let i1 = show("A seed=歌1", &g1);
+        let i2 = show("A seed=歌2", &g2);
+        let overlap: Vec<_> = i1.intersection(&i2).collect();
+        eprintln!(
+            "A/B 重合 {}/{} vs {} → {}",
+            overlap.len(),
+            i1.len(),
+            i2.len(),
+            if overlap.len() * 2 > i1.len().min(i2.len()) {
+                "重合过半=seed 疑似无效"
+            } else {
+                "两组不同=seed 生效"
+            }
+        );
+
+        // D：songId=歌2、startMusicId=歌1 → 结果像谁
+        let biz_d = serde_json::Map::from_iter([
+            ("songId".into(), json!(s2.to_string())),
+            ("type".into(), json!("fromPlayOne")),
+            ("playlistId".into(), json!(love_id.to_string())),
+            ("startMusicId".into(), json!(s1.to_string())),
+            ("count".into(), json!("15")),
+        ]);
+        // E：songId=歌1、startMusicId=歌2
+        let biz_e = serde_json::Map::from_iter([
+            ("songId".into(), json!(s1.to_string())),
+            ("type".into(), json!("fromPlayOne")),
+            ("playlistId".into(), json!(love_id.to_string())),
+            ("startMusicId".into(), json!(s2.to_string())),
+            ("count".into(), json!("15")),
+        ]);
+        for (tag, biz) in [("D songId=2 start=1", biz_d), ("E songId=1 start=2", biz_e)] {
+            match ncm.post_eapi("/playmode/intelligence/list", biz).await {
+                Ok(v) => {
+                    let g: Vec<Value> = v["data"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|it| {
+                                    let si = &it["songInfo"];
+                                    if si.is_object() {
+                                        Some(si.clone())
+                                    } else if it["id"].is_number() {
+                                        Some(it.clone())
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let ids = show(tag, &g);
+                    let ov1 = ids.intersection(&i1).count();
+                    let ov2 = ids.intersection(&i2).count();
+                    eprintln!("{tag}: 与seed1重合 {ov1}、与seed2重合 {ov2}");
+                }
+                Err(e) => eprintln!("{tag} 失败: {e:#}"),
+            }
         }
     }
 }
