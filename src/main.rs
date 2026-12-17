@@ -191,9 +191,10 @@ enum Commands {
         /// 从文件读取目标列表，每行一个
         #[arg(short = 'f', long, value_name = "file")]
         file: Option<PathBuf>,
-        /// 段落选举 N 或 A-B：前 N 首、第 A 到 B 首、A- 到末尾，0 全部
-        #[arg(help_heading = "队列", short = 'n', long, default_value = "0",
-            value_parser = model::parse_range, value_name = "range")]
+        /// 段落选举（逗号分多段按书写序拼接）：N 前 N、A-B 区间、A* 到尾、
+        /// $N 末尾 N、~块 反转、* 全部（如 2-47,~30、*9,16*）
+        #[arg(help_heading = "队列", short = 'r', long = "range", alias = "limit",
+            default_value = "0", value_parser = model::parse_range, value_name = "range")]
         limit: model::RangeSpec,
         /// 初始播放模式 cycle[,shuffle] 或 heart:KEY：KEY 为起始曲 id 或只在我喜欢列表内搜索的关键词
         #[arg(help_heading = "队列", short = 'T', long = "mode", value_name = "mode",
@@ -2588,7 +2589,7 @@ async fn run(cli: Cli) -> Result<i32> {
             // 纯数字目标 id 查询失败/空 → 降级当关键词搜索（数字歌单场景，有效 id 仍优先）
             let mut target_errs: Vec<String> = Vec::new();
             // 多源（多 target / --daily / --roam 混编）时 resolve 全量拉——
-            // -n 段落是对拼接后总列表的选举，逐源各截 start+count 会错位（m1200）；
+            // -r 段落是对拼接后总列表的选举，逐源各截右端最大会错位（m1200/m1334）；
             // 单源保持 O(start+count) 截 id 优化（大歌单首首开播不吃全量详情）
             let multi_source = targets.len() + usize::from(daily) + usize::from(roam) > 1;
             for t in &targets {

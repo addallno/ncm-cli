@@ -320,7 +320,7 @@ impl Ncm {
     }
 
     /// 歌单：详情取 trackIds 后分批拉曲目
-    /// limit>0 时先截断 id 列表再拉详情（O(全量)→O(limit)，info/play -n 下沉，C P0）
+    /// limit>0 时先截断 id 列表再拉详情（O(全量)→O(limit)，info -n / play -r 下沉，C P0）
     pub async fn playlist(&self, id: u64, limit: usize) -> Result<(Vec<Value>, String)> {
         let data = self
             .get_json("/api/v6/playlist/detail", &[("id", id.to_string())])

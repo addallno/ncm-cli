@@ -540,8 +540,8 @@ mod parse_error_tests {
 
     #[test]
     fn invalid_range_uses_short_name() {
-        let out = humanize(&["ncm", "play", "x", "-n", "abc"]);
-        assert!(out.contains("-n <range> 取值无效：abc"), "实际: {out}");
+        let out = humanize(&["ncm", "play", "x", "-r", "abc"]);
+        assert!(out.contains("-r <range> 取值无效：abc"), "实际: {out}");
         assert!(out.contains("无效段落"), "保留 parser 消息: {out}");
     }
 

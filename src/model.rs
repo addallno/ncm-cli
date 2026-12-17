@@ -192,110 +192,232 @@ fn parse_target(target: &str) -> Result<(&'static str, String, bool)> {
 }
 
 /// 解析目标：ID / 链接 / list.123 → 曲目列表 + 描述
-/// `-n` 段落选举（sed 语义，m1200）：start=0-based 起点、count=长度（None=到末尾）
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// `-n`/`-r` 段落选举（m1334 定稿）：多段有序拼接 + `~` reverse 块。
+/// 段：`N`/`-N`/`^N`/`*N` 前 N、`A-B` 区间、`A*`/`A-`/`A$` 到尾、
+/// `*`/`^-$` 全部、`^`/`$` 单点、`$N` 末尾 N；运算：`,` 多段
+///（书写序=播放序、先写先得去重）、`~块` 对称反转（i→L+1-i，块内升序）。
+/// breaking（m1334）：`,` 不再是区间分隔（旧 `10,30`=10到30 → 现=前10并前30）
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct RangeSpec {
-    pub start: usize,
-    pub count: Option<usize>,
+    segs: Vec<Seg>,
 }
 
-impl Default for RangeSpec {
-    /// `0`/空 = 全部（-n 旧语义「0 为全部」兼容）
-    fn default() -> Self {
-        Self {
-            start: 0,
-            count: None,
-        }
-    }
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Seg {
+    block: Block,
+    rev: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Block {
+    /// 全部（`*` / `0` / `^-$`）
+    All,
+    /// 前 N（`N`/`-N`/`^N`/`*N`；`$N`=末尾N 归一化为 rev+Head）
+    Head(usize),
+    /// 第 A..B（B=None 到尾）
+    Span(usize, Option<usize>),
 }
 
 impl RangeSpec {
-    /// resolve 阶段需拉取的条数：0=全量（全部/到末尾），否则 start+count
-    pub fn fetch_count(self) -> usize {
-        match self.count {
-            None => 0, // 到末尾：全量拉，本地 skip start
-            Some(c) => self.start + c,
+    /// resolve 阶段需拉取的条数：0=全量（全体/到尾/`~` 反转依赖总长），
+    /// 否则取各段右端最大（多段 m1334）
+    pub fn fetch_count(&self) -> usize {
+        if self.segs.is_empty() {
+            return 0; // 0/空=全部
         }
+        if self
+            .segs
+            .iter()
+            .any(|s| s.rev || matches!(s.block, Block::All | Block::Span(_, None)))
+        {
+            return 0;
+        }
+        self.segs
+            .iter()
+            .map(|s| match s.block {
+                Block::Head(n) => n,
+                Block::Span(_, Some(b)) => b,
+                // None 已被上面的 any 早退拦下，此处仅为编译穷尽
+                Block::Span(_, None) | Block::All => 0,
+            })
+            .max()
+            .unwrap_or(0)
     }
-    /// 对完整列表就地截取：先去头 start、再截 count——在原始列表获取之后、
-    /// shuffle 等模式处理之前调用（m1200：先选段再模式化，否则随机无意义）
-    pub fn apply(self, songs: &mut Vec<Value>) {
-        if self.start > 0 {
-            let n = self.start.min(songs.len());
-            songs.drain(..n);
+
+    /// 对完整列表选举：按段书写序拼接、块内恒升序、先写先得去重——
+    /// 在原始列表获取之后、shuffle 等模式处理之前调用（m1200：先选段再模式化）
+    pub fn apply(&self, songs: &mut Vec<Value>) {
+        if self.segs.is_empty() {
+            return; // 0/空=全部
         }
-        if let Some(c) = self.count {
-            songs.truncate(c);
+        let l = songs.len();
+        let mut seen = std::collections::HashSet::new();
+        let mut order: Vec<usize> = Vec::new();
+        for seg in &self.segs {
+            let mut idx: Vec<usize> = match &seg.block {
+                Block::All => (1..=l).collect(),
+                Block::Head(n) => (1..=(*n).min(l)).collect(),
+                Block::Span(a, b) => {
+                    let end = (*b).unwrap_or(l).min(l);
+                    if *a > end {
+                        Vec::new() // 起点超长：截空不 panic
+                    } else {
+                        (*a..=end).collect()
+                    }
+                }
+            };
+            if seg.rev {
+                // `~` 反转：对称映射后块内恢复升序（`~10`=末尾10 仍正序播放）
+                idx = idx.into_iter().map(|i| l + 1 - i).collect();
+                idx.sort_unstable();
+            }
+            for i in idx {
+                if seen.insert(i) {
+                    order.push(i);
+                }
+            }
         }
+        // 恒等（如 `*` 全选）不重建，免整表 clone
+        if order.len() == l && order.iter().enumerate().all(|(k, &v)| v == k + 1) {
+            return;
+        }
+        let src = std::mem::take(songs);
+        *songs = order.iter().map(|&i| src[i - 1].clone()).collect();
     }
 }
 
-/// 解析 `-n` 值（clap value_parser）：
-/// - `0`/空 → 全部；`N` 或 `-N` → 前 N 首（1-based）
-/// - `A-B` / `A,B` → 第 A 到 B 首（sed 语义，含端）
-/// - `A-` / `A,` → 第 A 首到末尾
+/// 解析 `-r`/`-n` 选举值（clap value_parser，m1334 定稿语法）：
+/// 段以 `,` 分隔按书写序拼接；段内 `N`/`-N`/`^N`/`*N` 前 N、`A-B` 区间、
+/// `A*`/`A-`/`A$` 到尾、`*` 全部、`^`/`$` 单点、`$N` 末尾 N、`~块` 反转
 pub fn parse_range(s: &str) -> std::result::Result<RangeSpec, String> {
-    let bad = || format!("无效段落 {s:?}，须为 N / A-B / A,B / A-（如 10、2,30、10-）");
-    let s = s.trim();
-    if s.is_empty() || s == "0" {
-        return Ok(RangeSpec::default());
+    let whole = s.trim();
+    if whole.is_empty() || whole == "0" {
+        return Ok(RangeSpec::default()); // 0/空=全部（旧语义兼容）
     }
-    // 前 N：`-10`（clap `-n -10` 会把 "-10" 当值传入）
-    if let Some(rest) = s.strip_prefix('-') {
-        let n: usize = rest.trim().parse().map_err(|_| bad())?;
-        return if n == 0 {
-            Ok(RangeSpec::default())
-        } else {
-            Ok(RangeSpec {
-                start: 0,
-                count: Some(n),
-            })
-        };
+    let mut segs = Vec::new();
+    for part in whole.split(',') {
+        segs.push(parse_seg(part.trim(), whole)?);
     }
-    if let Ok(n) = s.parse::<usize>() {
-        return if n == 0 {
-            Ok(RangeSpec::default())
-        } else {
-            Ok(RangeSpec {
-                start: 0,
-                count: Some(n),
-            })
-        };
-    }
-    // A-B / A,B / A- / A,
-    let sep = if s.contains('-') {
-        '-'
-    } else if s.contains(',') {
-        ','
-    } else {
-        return Err(bad());
+    Ok(RangeSpec { segs })
+}
+
+/// 单段解析；`whole` 用于错误文案回显用户原始输入
+fn parse_seg(p: &str, whole: &str) -> std::result::Result<Seg, String> {
+    let bad = || -> String {
+        format!(
+            "无效段落 {whole:?}：须为 N / A-B / A* / ^ / $ / $N 或 ~块反转，\
+             逗号分多段（如 2-47,~30、*9,16*）"
+        )
     };
-    let (a_s, b_s) = s.split_once(sep).ok_or_else(bad)?;
-    let a: usize = a_s.trim().parse().map_err(|_| bad())?;
-    if a == 0 {
-        return Err("段落从 1 开始（如 1、1,10、10-）".to_string());
+    if p.is_empty() {
+        return Err(bad()); // 空段：`10,` / `1,,2`
     }
-    if b_s.trim().is_empty() {
-        return Ok(RangeSpec {
-            start: a - 1,
-            count: None,
+    // `~` 反转前缀（m1336：`!` 有逻辑非歧义弃用；A/E 字母端点不采用）；
+    // 循环剥离支持 `~~` 双重反转（还原）
+    let mut rev = false;
+    let mut p = p;
+    while let Some(rest) = p.strip_prefix('~') {
+        rev = !rev;
+        p = rest.trim();
+    }
+    if p.is_empty() {
+        return Err(bad());
+    }
+    // 全部 / 单点锚
+    if p == "*" || p == "^-$" {
+        return Ok(Seg {
+            block: Block::All,
+            rev,
         });
     }
-    let b: usize = b_s.trim().parse().map_err(|_| bad())?;
-    if b < a {
-        return Err(format!("段落终点 {b} 小于起点 {a}"));
+    if p == "^" {
+        return Ok(Seg {
+            block: Block::Span(1, Some(1)),
+            rev,
+        });
     }
-    Ok(RangeSpec {
-        start: a - 1,
-        count: Some(b - a + 1),
-    })
+    if p == "$" {
+        // 最后 1 首 = 反转(前1)
+        return Ok(Seg {
+            block: Block::Head(1),
+            rev: !rev,
+        });
+    }
+    // `$N` 末尾 N（锚点速记 = `~N`）
+    if let Some(rest) = p.strip_prefix('$') {
+        let n = parse_idx(rest).ok_or_else(bad)?;
+        return Ok(Seg {
+            block: Block::Head(n),
+            rev: !rev,
+        });
+    }
+    // `-N` 前 N（clap 会把 "-10" 当值传入）
+    if let Some(rest) = p.strip_prefix('-') {
+        let n: usize = rest.trim().parse().map_err(|_| bad())?;
+        return Ok(Seg {
+            block: if n == 0 { Block::All } else { Block::Head(n) },
+            rev,
+        });
+    }
+    // `^N` / `*N` 前 N
+    if let Some(rest) = p.strip_prefix(['^', '*']) {
+        let n = parse_idx(rest).ok_or_else(bad)?;
+        return Ok(Seg {
+            block: Block::Head(n),
+            rev,
+        });
+    }
+    // 裸 `N` 前 N（m1200 主推形态）
+    if let Ok(n) = p.parse::<usize>() {
+        return Ok(Seg {
+            block: if n == 0 { Block::All } else { Block::Head(n) },
+            rev,
+        });
+    }
+    // `A-B` / `A-` / `A-$` 区间（`-` 为唯一区间分隔）
+    if let Some((a_s, b_s)) = p.split_once('-') {
+        let a = parse_idx(a_s).ok_or_else(bad)?;
+        let b_s = b_s.trim();
+        if b_s.is_empty() || b_s == "$" {
+            return Ok(Seg {
+                block: Block::Span(a, None),
+                rev,
+            });
+        }
+        let b = parse_idx(b_s).ok_or_else(bad)?;
+        if b < a {
+            return Err(format!("段落终点 {b} 小于起点 {a}"));
+        }
+        return Ok(Seg {
+            block: Block::Span(a, Some(b)),
+            rev,
+        });
+    }
+    // `A*` / `A$` 到尾
+    if let Some((a_s, b_s)) = p.split_once('*').or_else(|| p.split_once('$')) {
+        if b_s.trim().is_empty() {
+            let a = parse_idx(a_s).ok_or_else(bad)?;
+            return Ok(Seg {
+                block: Block::Span(a, None),
+                rev,
+            });
+        }
+        return Err(bad());
+    }
+    Err(bad())
+}
+
+/// 位置解析：1-based 正整数（0 与乱码返回 None）
+fn parse_idx(s: &str) -> Option<usize> {
+    let n: usize = s.trim().parse().ok()?;
+    (n >= 1).then_some(n)
 }
 
 pub async fn resolve_target(
     ncm: &Ncm,
     target: &str,
     prefer_artist: bool,
-    limit: usize, // >0 时歌单拉取先截 id（play -n 下沉；单曲/下载传 0 全量）
+    limit: usize, // >0 时歌单拉取先截 id（play -r 下沉；单曲/下载传 0 全量）
 ) -> Result<(Vec<Value>, String)> {
     let (kind, id, explicit) = parse_target(target)?;
     let kind = if !explicit && prefer_artist {
@@ -396,81 +518,117 @@ mod range_tests {
     use super::*;
     use serde_json::json;
 
-    /// -n 段落选举（m1200 sed 语义）：N/-N 前 N、A-B/A,B 含端段、A-/A, 到末尾
+    /// 解析为 (block, rev) 序列，断言更直白
+    fn segs(s: &str) -> Vec<(Block, bool)> {
+        parse_range(s)
+            .unwrap()
+            .segs
+            .into_iter()
+            .map(|g| (g.block, g.rev))
+            .collect()
+    }
+
+    /// m1334 定稿语法：单段形态全覆盖（前 N/区间/到尾/锚/末尾/反转）
     #[test]
     fn parse_range_variants() {
         let r = parse_range;
         // 全部
         assert_eq!(r("0"), Ok(RangeSpec::default()));
         assert_eq!(r(""), Ok(RangeSpec::default()));
-        // 前 N（含 -N 形态）
+        assert_eq!(segs("*"), vec![(Block::All, false)]);
+        assert_eq!(segs("^-$"), vec![(Block::All, false)]);
+        // 前 N：裸 N 主推 + -N/^N/*N 等价形态
+        assert_eq!(segs("10"), vec![(Block::Head(10), false)]);
+        assert_eq!(segs("-10"), vec![(Block::Head(10), false)]);
+        assert_eq!(segs("^10"), vec![(Block::Head(10), false)]);
+        assert_eq!(segs("*10"), vec![(Block::Head(10), false)]);
+        // 区间（`-` 唯一间隔符；`,` 不再是区间——breaking）
+        assert_eq!(segs("10-30"), vec![(Block::Span(10, Some(30)), false)]);
         assert_eq!(
-            r("10"),
-            Ok(RangeSpec {
-                start: 0,
-                count: Some(10)
-            })
+            segs("1,10"),
+            vec![(Block::Head(1), false), (Block::Head(10), false)]
         );
+        // 到尾：A- / A$ / A*
+        assert_eq!(segs("10-"), vec![(Block::Span(10, None), false)]);
+        assert_eq!(segs("10$"), vec![(Block::Span(10, None), false)]);
+        assert_eq!(segs("10*"), vec![(Block::Span(10, None), false)]);
+        // 单点锚：^ 首、$ 尾（= 反转前 1）
+        assert_eq!(segs("^"), vec![(Block::Span(1, Some(1)), false)]);
+        assert_eq!(segs("$"), vec![(Block::Head(1), true)]);
+        // $N 末尾 N（= ~N）
+        assert_eq!(segs("$20"), vec![(Block::Head(20), true)]);
+        assert_eq!(segs("~20"), vec![(Block::Head(20), true)]);
+        // `~` 双重反转 = 还原
+        assert_eq!(segs("~~5"), vec![(Block::Head(5), false)]);
+        // 多段书写序
         assert_eq!(
-            r("-10"),
-            Ok(RangeSpec {
-                start: 0,
-                count: Some(10)
-            })
+            segs("2-47,~30"),
+            vec![(Block::Span(2, Some(47)), false), (Block::Head(30), true)]
         );
-        // 第 A 到 B（- 与 , 两种写法，sed 含端）
-        assert_eq!(
-            r("10-30"),
-            Ok(RangeSpec {
-                start: 9,
-                count: Some(21)
-            })
-        );
-        assert_eq!(
-            r("10,30"),
-            Ok(RangeSpec {
-                start: 9,
-                count: Some(21)
-            })
-        );
-        assert_eq!(
-            r("1,10"),
-            Ok(RangeSpec {
-                start: 0,
-                count: Some(10)
-            })
-        );
-        // 到末尾
-        assert_eq!(
-            r("10-"),
-            Ok(RangeSpec {
-                start: 9,
-                count: None
-            })
-        );
-        assert_eq!(
-            r("10,"),
-            Ok(RangeSpec {
-                start: 9,
-                count: None
-            })
-        );
-        // 非法：0 起点、终点小于起点、乱码
+        // 非法：0 起点、终点小于起点、乱码、空段
         assert!(r("0-5").is_err());
         assert!(r("30-10").is_err());
         assert!(r("abc").is_err());
-        // fetch_count：全部/到末尾=0（全量拉）、段落=start+count
-        assert_eq!(RangeSpec::default().fetch_count(), 0);
-        assert_eq!(r("10-").unwrap().fetch_count(), 0);
-        assert_eq!(r("10-30").unwrap().fetch_count(), 30);
-        // apply：先去头再截尾
+        assert!(r("10,").is_err());
+        assert!(r("1,,2").is_err());
+    }
+
+    /// fetch_count：全体/到尾/`~` 反转=0（全量拉），否则各段右端最大
+    #[test]
+    fn fetch_count_multi_seg() {
+        let fc = |s: &str| parse_range(s).unwrap().fetch_count();
+        assert_eq!(fc("0"), 0);
+        assert_eq!(fc("10-"), 0);
+        assert_eq!(fc("~30"), 0); // 反转依赖总长
+        assert_eq!(fc("$20"), 0);
+        assert_eq!(fc("10-30"), 30);
+        assert_eq!(fc("10"), 10);
+        assert_eq!(fc("2-47,10"), 47); // 多段取右端最大
+        assert_eq!(fc("*9,16*"), 0); // 含到尾段 → 全量
+    }
+
+    /// apply：段书写序=播放序、先写先得去重、`~` 反转块内升序
+    #[test]
+    fn apply_order_dedup_reverse() {
+        // 用户场景 12：先放末尾 3 再放前 2
+        let mut v: Vec<Value> = (1..=10).map(|i| json!(i)).collect();
+        parse_range("$3,^2").unwrap().apply(&mut v);
+        assert_eq!(
+            v.iter().map(|x| x.as_i64().unwrap()).collect::<Vec<_>>(),
+            vec![8, 9, 10, 1, 2]
+        );
+        // 用户场景 9：排除 10-15 = *9,16*
+        let mut v: Vec<Value> = (1..=20).map(|i| json!(i)).collect();
+        parse_range("*9,16*").unwrap().apply(&mut v);
+        assert_eq!(
+            v.iter().map(|x| x.as_i64().unwrap()).collect::<Vec<_>>(),
+            (1..=9).chain(16..=20).collect::<Vec<_>>()
+        );
+        // 去重：重叠先写先得
+        let mut v: Vec<Value> = (1..=10).map(|i| json!(i)).collect();
+        parse_range("1-5,3-7").unwrap().apply(&mut v);
+        assert_eq!(
+            v.iter().map(|x| x.as_i64().unwrap()).collect::<Vec<_>>(),
+            (1..=7).collect::<Vec<_>>()
+        );
+        // ~10 = 末尾 10 且正序
         let mut v: Vec<Value> = (1..=100).map(|i| json!(i)).collect();
-        r("10-30").unwrap().apply(&mut v);
-        assert_eq!(v.len(), 21);
-        assert_eq!(v[0], json!(10));
-        assert_eq!(v[20], json!(30));
+        parse_range("~10").unwrap().apply(&mut v);
+        assert_eq!(
+            v.iter().map(|x| x.as_i64().unwrap()).collect::<Vec<_>>(),
+            (91..=100).collect::<Vec<_>>()
+        );
+        // 单点 $ = 最后 1 首
+        let mut v: Vec<Value> = (1..=5).map(|i| json!(i)).collect();
+        parse_range("$").unwrap().apply(&mut v);
+        assert_eq!(v, vec![json!(5)]);
+        // 恒等 `*`：长度不变
+        let mut v: Vec<Value> = (1..=6).map(|i| json!(i)).collect();
+        parse_range("*").unwrap().apply(&mut v);
+        assert_eq!(v.len(), 6);
+        // 起点超长：截空不 panic
         let mut v2: Vec<Value> = (1..=5).map(|i| json!(i)).collect();
-        r("10-").unwrap().apply(&mut v2); // 起点超长：截空不 panic
+        parse_range("10-").unwrap().apply(&mut v2);
         assert!(v2.is_empty());
     }
 }
