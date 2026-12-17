@@ -929,6 +929,11 @@ fn spawn_lyric_retry(
     const MAX_TRY: u8 = 5;
     {
         let mut m = LYRIC_ATTEMPTS.lock().unwrap_or_else(|e| e.into_inner());
+        // 淘汰超 10min 的旧记录（m1217 内存审计 113③）：static 只 insert
+        // 不 remove 会随播放曲数无限涨（64-80B/首）；MAX_TRY 后的记录
+        // 10min 内仍有效防重试，过期即清（长跑重试语义不变）
+        const TTL: std::time::Duration = std::time::Duration::from_secs(600);
+        m.retain(|_, (last, _)| now.duration_since(*last) < TTL);
         match m.get_mut(&tid) {
             Some((last, n)) => {
                 if now.duration_since(*last) < GAP || *n >= MAX_TRY {

@@ -2823,6 +2823,9 @@ async fn run(cli: Cli) -> Result<i32> {
                     }
                 }
             }
+            // 原始 JSON 早释放（m1217 内存审计 113②）：入队只需 tracks，
+            // songs 此后无引用——800 首 1-5MB 不再驻留到收尾
+            drop(songs);
             // 分批取址（m1196 首首优先开播）：mpv+unix 下只取第 1 首在线地址
             // 即 spawn mpv 出声——感知开播耗时 = 首首单首，而非全批最慢首
             // （原 prefetch=6 需 6 首全取完 12-20s+）；其余曲进 pending 由
