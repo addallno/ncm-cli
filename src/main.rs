@@ -4885,6 +4885,12 @@ async fn guard_loop(
                         "nav",
                         &format!("ShuffleTail：尾部 {} 项已重排重建", tail.len()),
                     );
+                    // 洗尾后立即触发保鲜（m1217 112⑤）：重排到 pos+1.. 的项
+                    // 可能 10min+ 未刷（原在保鲜窗口外），mpv append 即
+                    // prefetch 旧直链会 403——置保鲜过期，continue 后
+                    // NAV_NOTIFY 自唤醒下轮即刷 [cur±5] 新 URL，正式播放前
+                    // 替换完成（prefetch 失败仅浪费一次预取，不跳曲）
+                    last_back = tokio::time::Instant::now() - std::time::Duration::from_secs(61);
                     navigated = true;
                     continue;
                 }
