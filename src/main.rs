@@ -2823,6 +2823,9 @@ async fn run(cli: Cli) -> Result<i32> {
                     }
                 }
             }
+            // -n 封顶总播放（m1350 拍板）：显式范围 → 选举后的真实总量，
+            // 心动/漫游续入到此量即停；`-n 0`（segs 空）→ 0=不封顶保持无限流
+            let play_limit = if limit.is_explicit() { songs.len() } else { 0 };
             // 原始 JSON 早释放（m1217 内存审计 113②）：入队只需 tracks，
             // songs 此后无引用——800 首 1-5MB 不再驻留到收尾
             drop(songs);
@@ -3229,6 +3232,7 @@ async fn run(cli: Cli) -> Result<i32> {
                     quick_tasks.clone(),
                     liked.clone(),
                     nav.clone(),
+                    play_limit,
                 )));
                 (handle, key_reader, Some(quick_tasks))
             } else {
@@ -3492,6 +3496,7 @@ async fn run(cli: Cli) -> Result<i32> {
                                 }),
                                 liked.clone(),
                                 nav.clone(),
+                                play_limit,
                             )));
                         }
                     }
@@ -4746,6 +4751,7 @@ async fn guard_loop(
     quick: std::sync::Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     liked: player::SharedLiked,
     nav: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<player::NavCmd>>>,
+    play_limit: usize, // -n 封顶总播放：0=不封顶（心动/漫游无限流），>0=达量停
 ) {
     let wanted_flac = matches!(quality.as_str(), "lossless" | "hires");
     let mut req_id: u64 = 9000;
@@ -5420,6 +5426,18 @@ async fn guard_loop(
             if !roam && player::play_state().cycle != player::Cycle::Heart {
                 continue;
             }
+            // -n 封顶总播放（m1350 拍板）：已入 mpv 的 count（mpv 不删已播
+            // 前缀，含已播）= 已用额度，达 play_limit 即停续入、播完自然
+            // 退出；play_limit=0（`-n 0`）不封顶，保持心动/漫游无限流
+            let remain = if play_limit == 0 {
+                usize::MAX
+            } else {
+                play_limit.saturating_sub(count as usize)
+            };
+            if remain == 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                continue;
+            }
             // 心动（m1200 重做）：种子=启动时定的起始曲（heart:KEY 或列表首曲，
             // 不随当前曲漂移）、playlistId=我喜欢歌单 id——旧实现缺 pid 参数
             // code=-1 后静默回退私人FM，就是「心动像随机」的根因；
@@ -5437,7 +5455,8 @@ async fn guard_loop(
                     continue;
                 }
                 let pool = config::fm_limit().max(3) * 10;
-                let take_max = config::fm_limit().max(1) as usize;
+                // 每轮续入上限 = min(fm_limit, 封顶剩余额度)
+                let take_max = (config::fm_limit().max(1) as usize).min(remain);
                 let mut roll = 0u64;
                 let mut added = 0usize;
                 for _round in 0..3 {
@@ -5524,7 +5543,7 @@ async fn guard_loop(
                 continue;
             }
             let mut added = 0usize;
-            for song in &fm {
+            for song in fm.iter().take(remain) {
                 let t = Track::from_json(song);
                 if seen.insert(t.id) {
                     pending

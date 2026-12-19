@@ -219,6 +219,12 @@ enum Block {
 }
 
 impl RangeSpec {
+    /// 是否显式给了选举范围（segs 非空）：`-n 0`/空=不封顶（心动/漫游
+    /// 无限续入），显式范围则以选举总量封顶总播放（m1350 拍板）
+    pub fn is_explicit(&self) -> bool {
+        !self.segs.is_empty()
+    }
+
     /// resolve 阶段需拉取的条数：0=全量（全体/到尾/`~` 反转依赖总长），
     /// 否则取各段右端最大（多段 m1334）
     pub fn fetch_count(&self) -> usize {
