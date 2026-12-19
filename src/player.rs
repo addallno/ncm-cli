@@ -650,6 +650,40 @@ pub fn cleanup_socket(path: &Path) {
     let _ = std::fs::remove_file(path);
 }
 
+/// OC-38：检测部署位 `~/cmd/ncm` 是否比自身新（播放中升级了二进制但进程
+/// 还是旧版 = 修复不生效的误判来源）——新则开播一次性提示「重启后生效」。
+/// 每进程至多查一次/提示一次（AtomicBool swap），检测失败静默不打扰。
+static NEW_VER_HINTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 检测 `home/cmd/ncm` 是否比自身二进制新（同一文件=部署位跑自身 → false；
+/// 任一侧元数据缺失 → false 静默）。抽出便于单测。
+fn deployed_newer_than(home: &std::path::Path, me: &std::path::Path) -> bool {
+    let Ok(mine) = std::fs::metadata(me).and_then(|m| m.modified()) else {
+        return false;
+    };
+    let deployed = home.join("cmd").join("ncm");
+    if deployed == me {
+        return false; // 自己就跑在部署位（同一文件）
+    }
+    let Ok(theirs) = std::fs::metadata(&deployed).and_then(|m| m.modified()) else {
+        return false;
+    };
+    theirs > mine
+}
+
+fn hint_new_version_once() {
+    if NEW_VER_HINTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return; // 已提示过（多 overlay / 重复调用），勿刷屏
+    }
+    let newer = std::env::current_exe()
+        .ok()
+        .and_then(|me| std::env::var_os("HOME").map(|h| (me, h)))
+        .is_some_and(|(me, home)| deployed_newer_than(std::path::Path::new(&home), &me));
+    if newer {
+        toast("检测到新版本已部署，重启后生效");
+    }
+}
+
 /// 播放期提示：overlay 活着时走第二行 FEEDBACK（2s 自动消失不留痕，
 /// 与按键反馈同位同风格）；overlay 停了才退回「清底行+滚动区打印」老路径
 pub fn toast(msg: &str) {
@@ -1116,6 +1150,10 @@ async fn overlay_loop(
         write.write_all(cmd.as_bytes()).await?;
     }
     write.flush().await?;
+
+    // OC-38：部署位 ~/cmd/ncm 比自身新（播放中已升级但进程还是旧二进制）→
+    // 开播一次性提示，防「修好的没生效」误判；每进程至多一次，勿刷屏
+    hint_new_version_once();
 
     let mut cur_idx: usize = 0;
     let mut last_line: Option<(String, Option<String>)> = None;
@@ -1815,6 +1853,46 @@ fn fmt_t(s: f64) -> String {
 #[cfg(all(test, unix))]
 mod tests {
     use super::{current_line, useful_log, Cycle, LyricTrack, PlayState};
+
+    // —— OC-38 部署位新版本检测（deployed_newer_than 四形态）——
+    #[test]
+    fn deployed_newer_detection() {
+        use std::os::unix::ffi::OsStrExt;
+        // 显式 mtime（秒），防同秒写入精度 flaky
+        let set_mtime = |p: &std::path::Path, secs: i64| {
+            let tv = libc::timeval {
+                tv_sec: secs,
+                tv_usec: 0,
+            };
+            let times = [tv, tv];
+            let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::utimes(c.as_ptr(), times.as_ptr()) }, 0);
+        };
+        let dir = std::env::temp_dir().join(format!("ncm-oc38-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(dir.join("cmd"));
+        let me = dir.join("me-bin");
+        let deployed = dir.join("cmd").join("ncm");
+        std::fs::write(&me, b"a").unwrap();
+        std::fs::write(&deployed, b"b").unwrap();
+
+        set_mtime(&me, 1000);
+        set_mtime(&deployed, 2000);
+        assert!(super::deployed_newer_than(&dir, &me), "部署位更新 → true");
+
+        set_mtime(&deployed, 500);
+        assert!(!super::deployed_newer_than(&dir, &me), "部署位更旧 → false");
+
+        std::fs::remove_file(&deployed).unwrap();
+        assert!(!super::deployed_newer_than(&dir, &me), "部署位缺失 → false");
+
+        // 同一文件（自身就跑在部署位）→ false，不自我提示
+        std::fs::write(&deployed, b"b").unwrap();
+        assert!(
+            !super::deployed_newer_than(&dir, &dir.join("cmd").join("ncm")),
+            "同一文件 → false"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     // —— 心动起始曲 key（m1200）——
     #[test]
