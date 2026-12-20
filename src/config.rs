@@ -270,7 +270,7 @@ pub fn all_keys() -> &'static [(&'static str, &'static str, &'static str)] {
         (
             "play.mode",
             "sequential",
-            "初始播放模式 sequential|list-loop|single-loop|shuffle|random-loop|heart（默认顺序，播放中 Tab 循环切换）",
+            "初始播放模式 cycle[,shuffle]：sequential|list-loop|single-loop|heart[,shuffle]（旧值 shuffle/random-loop 兼容；默认顺序，播放中 Tab 切换）",
         ),
         ("play.show-comments", "false", "显示评论 true|false"),
         (

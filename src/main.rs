@@ -2933,10 +2933,19 @@ async fn run(cli: Cli) -> Result<i32> {
             let last_played = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
             let pending = std::sync::Arc::new(std::sync::Mutex::new(pending));
             // 心动模式（m1200）：播放流=基于起始曲的推荐流，原列表只做 seed/pool
-            //——启动即清 pending：否则 800+ 首原列表在 pos+8 续取下逐首播完
+            //——启动即把 pending 暂存进 heart_stash（106-B1/B2：旧 clear 不可逆，
+            // 改 stash 后 Tab 切出可恢复）：否则 800+ 首原列表在 pos+8 续取下逐首播完
             //（推荐要等 pending 空才触发），心动形同顺序播放
+            let heart_stash =
+                std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::<
+                    PendingItem,
+                >::new()));
             if init_state.cycle == player::Cycle::Heart {
-                pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                let mut p = pending.lock().unwrap_or_else(|e| e.into_inner());
+                let mut s = heart_stash.lock().unwrap_or_else(|e| e.into_inner());
+                let n = p.len();
+                s.append(&mut p); // 原列表待播整体移入 stash，pending 清空
+                log::info("nav", &format!("启动心动：暂存 {n} 首原列表待播"));
             }
 
             // 6) 歌词预取（mpv + unix 下 IPC 底行：有词滚歌词，无词显示歌名占位）
@@ -3240,6 +3249,7 @@ async fn run(cli: Cli) -> Result<i32> {
                     lyric_tracks.clone(),
                     quality.clone(),
                     pending.clone(),
+                    heart_stash.clone(),
                     roam,
                     fed.clone(),
                     queue.clone(),
@@ -3312,6 +3322,12 @@ async fn run(cli: Cli) -> Result<i32> {
                 let mut attempt = 1u32;
                 let mut cur_locations = locations;
                 let status = loop {
+                    // respawn 按当前播放状态重建三属性（106-B3）：启动 args 固化了
+                    // 启动时的循环/随机态，运行期 Tab/S 改过后重试不得带回旧值；
+                    // 自定义播放器启动时不注入三属性，同样不加（仅 mpv）
+                    if is_mpv {
+                        apply_state_to_args(&mut args, player::play_state());
+                    }
                     let mut cmd = tokio::process::Command::new(&prog);
                     cmd.args(&args)
                         .args(&cur_locations)
@@ -3502,6 +3518,7 @@ async fn run(cli: Cli) -> Result<i32> {
                                 lyric_tracks.clone(),
                                 quality.clone(),
                                 pending.clone(),
+                                heart_stash.clone(),
                                 roam,
                                 fed.clone(),
                                 queue.clone(),
@@ -4747,6 +4764,20 @@ async fn refresh_entry(
 /// 播放守护：队尾将尽时把 pending 续入 mpv（在线地址现取防过期），pending
 /// 耗尽且开启漫游时拉私人FM补充；歌词容器与播放列表索引对齐；
 /// 消费快捷下载按键请求（<key> 下载当前曲，用 download 板块凭据）；
+/// respawn/重试前按当前播放状态重建 mpv 三属性参数（106-B3）：
+/// 剔除启动时固化的 `--shuffle=/--loop-playlist=/--loop-file=`，按 state 重推。
+/// 纯函数便于单测；仅 is_mpv 调用（三属性只对 mpv 注入）。
+fn apply_state_to_args(args: &mut Vec<String>, state: player::PlayState) {
+    args.retain(|a| {
+        !(a.starts_with("--shuffle=")
+            || a.starts_with("--loop-playlist=")
+            || a.starts_with("--loop-file="))
+    });
+    for (k, v) in state.props() {
+        args.push(format!("--{k}={v}"));
+    }
+}
+
 /// 暂停时周期性重取已入队 URL 并经 IPC 替换（防网易直链 ~10min 过期）；
 /// 每轮把观测到的 playlist-pos 写入 last_played（异常退出重试续播用）；
 /// mpv 退出（IPC 连不上连续 3 次）静默结束
@@ -4759,6 +4790,7 @@ async fn guard_loop(
     tracks: Option<std::sync::Arc<std::sync::RwLock<Vec<player::LyricTrack>>>>,
     quality: String,
     pending: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<PendingItem>>>,
+    heart_stash: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<PendingItem>>>,
     roam: bool,
     fed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     queue: std::sync::Arc<std::sync::RwLock<Vec<(u64, String, u64)>>>,
@@ -4783,6 +4815,14 @@ async fn guard_loop(
         .collect();
     seen.extend(
         pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|p| p.track.id),
+    );
+    // 心动暂存的原列表（启动即移入，106-B1）：其 id 同样防重入
+    seen.extend(
+        heart_stash
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
@@ -4866,6 +4906,33 @@ async fn guard_loop(
         };
         for cmd in navs {
             match cmd {
+                player::NavCmd::HeartSwitch { entering } => {
+                    // 106-B1/B2：跨心动边界的待播列表暂存/恢复（可逆）。
+                    // 进入：pending（原列表未播部分）整体移入 stash，清空后由
+                    //   intelligence 推荐接管；切出：丢弃未播推荐，stash 恢复原列表。
+                    // 锁序恒 pending→stash（与 seen 扩展一致，防死锁）
+                    if entering {
+                        let mut p = pending.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut s = heart_stash.lock().unwrap_or_else(|e| e.into_inner());
+                        let n = p.len();
+                        s.append(&mut p);
+                        log::info("nav", &format!("进入心动：暂存 {n} 首原列表待播"));
+                    } else {
+                        let mut p = pending.lock().unwrap_or_else(|e| e.into_inner());
+                        let dropped = p.len(); // 心动未播推荐：丢弃
+                        p.clear();
+                        let mut s = heart_stash.lock().unwrap_or_else(|e| e.into_inner());
+                        let restored = s.len();
+                        p.append(&mut s);
+                        log::info(
+                            "nav",
+                            &format!(
+                                "退出心动：恢复 {restored} 首原列表待播（丢弃 {dropped} 首推荐）"
+                            ),
+                        );
+                    }
+                    continue;
+                }
                 player::NavCmd::ShuffleTail => {
                     // #26：mpv shuffle 恒 no，随机由 ncm 侧洗牌——洗牌 srcs+queue
                     // 未播尾部（同一交换序列保持平行）后删 mpv 尾部按新序重建，
@@ -5197,12 +5264,10 @@ async fn guard_loop(
                                                     // ncm）——头部直链若已过期（~10min），回卷瞬间 403 逐项跳过直至
                                                     // mpv 整表 broken 退出、ncm 跟退。提前把头部 [0,6) 刷鲜：最后一首
                                                     // 时长 3-4min > 60s 刷新周期，来得及在回卷前完成
-                                                    // 回卷预热条件 = 循环轴在列表循环（含随机循环=列表循环+随机；#31）
-                                                    // 或随机生效（顺序+shuffle）——m1217 起随机也回卷（S3），头部
-                                                    // 同样要提前刷鲜，否则回卷瞬间 403 逐项跳过
+                                                    // 回卷预热条件 = wraps_around()（106-R2：从 props 同源派生，
+                                                    // 与旧 `cycle==ListLoop || effective_shuffle` 在 8 组合下恒等）
             let st = player::play_state();
-            let near_end = (st.cycle == player::Cycle::ListLoop || st.effective_shuffle())
-                && cur + 6 >= count as usize;
+            let near_end = st.wraps_around() && cur + 6 >= count as usize;
             let snapshot: Vec<(u64, usize, PlaySrc)> = {
                 let q = queue.read().unwrap_or_else(|e| e.into_inner());
                 let s = srcs.read().unwrap_or_else(|e| e.into_inner());
@@ -5981,5 +6046,44 @@ mod cli_tests {
                 (player::Quick::Like, 2)
             ]
         );
+    }
+
+    #[test]
+    fn apply_state_to_args_replaces_three_props() {
+        // 106-B3：respawn 前剔除启动固化的三属性、按当前状态重推
+        let mut args = vec![
+            "--ao=pulse".to_string(),
+            "--shuffle=no".to_string(),
+            "--loop-playlist=no".to_string(),
+            "--loop-file=no".to_string(),
+            "--ytdl=no".to_string(),
+        ];
+        let st = player::PlayState::new(player::Cycle::ListLoop, false);
+        apply_state_to_args(&mut args, st);
+        assert_eq!(
+            args,
+            vec![
+                "--ao=pulse".to_string(),
+                "--ytdl=no".to_string(),
+                "--shuffle=no".to_string(),
+                "--loop-playlist=inf".to_string(),
+                "--loop-file=no".to_string(),
+            ],
+            "剔除旧三属性后按 ListLoop 重推，其余参数原序保留"
+        );
+        // 幂等：反复 respawn 不累积重复参数
+        apply_state_to_args(&mut args, st);
+        assert_eq!(args.len(), 5, "二次调用长度不变（不累积）");
+        // 运行期切到心动：respawn 带的是新状态而非启动值（106-B3 核心）
+        let heart = player::PlayState::new(player::Cycle::Heart, true);
+        apply_state_to_args(&mut args, heart);
+        assert!(args.contains(&"--loop-playlist=no".to_string()));
+        assert!(args.contains(&"--loop-file=no".to_string()));
+        assert_eq!(args.iter().filter(|a| a.starts_with("--loop-")).count(), 2);
+        // 单曲循环：loop-file=inf 才是它的回卷语义
+        let single = player::PlayState::new(player::Cycle::SingleLoop, false);
+        apply_state_to_args(&mut args, single);
+        assert!(args.contains(&"--loop-file=inf".to_string()));
+        assert!(args.contains(&"--loop-playlist=no".to_string()));
     }
 }

@@ -55,3 +55,24 @@
    验收：help 五路冒烟 + 管道零转义 + 错误路径冒烟（`-r '[search:x'` 未闭合中文短名）。
 5. **三绿 + 实弹冒烟**：`cargo test`/`clippy -D warnings`/`fmt --check`；实开播 `-r '[search:晴天]'` 队列数=匹配数、`-r '[dur:1m]'` 首数与时长合预算、`-d 'all[search:zzz不存在]'` 干净报错零下载。
 6. **commit push → 发版链**：bump 0.4.22 → tag → CI → Deploy → 远端 `--version`。
+
+---
+
+# PLAN-106 第一批 — 两轴模式审计真 bug/重复/文案（B1+B2/B3/B4/R1/R2/R7/B6）
+
+> 来源：TODO 106（2026-12-19 subagent 审计）。一步一验，三绿后中文 commit push → **攒版不发**（B5/B7 需拍板后另批）。
+
+1. **player.rs R1/R2/B6/B4**：`Cycle::supports_shuffle()`（effective_shuffle 与 S 键拒绝共用）；`PlayState::wraps_around()` 从 props 同源派生；S 键文案按 cycle 区分（心动/单曲循环各一句）；`apply_play_mode` 失败 `log::warn`。
+   验收：`supports_shuffle_truth_table`（4 态×2shuffle）、`wraps_around_matches_legacy_near_end`（8 组合恒等）单测绿。
+2. **player.rs B1 发信号**：`NavCmd::HeartSwitch{entering: bool}`；Tab 跨心动边界（进入/切出）push + notify。
+   验收：编译过、Tab 四态循环回归。
+3. **main.rs B1+B2 stash**：启动 `heart_stash` Arc + 心动启动 pending→stash（原 clear）；guard 签名+两处 spawn 传参；seen 扩展含 stash；消费臂 entering=stash.append(pending) / leaving=clear 推荐+stash 恢复（锁序恒 pending→stash）。
+   验收：实弹 `play list.17618659828 -T heart` → `[nav] 启动心动：暂存 822 首`；script pty 四 Tab → 进入/退出心动 stash/restore 各一行日志。
+4. **main.rs B3 respawn**：`apply_state_to_args(&mut args, play_state())` 纯函数（剔三属性重推，仅 is_mpv），respawn 循环每次 spawn 前调用。
+   验收：`apply_state_to_args_replaces_three_props`（幂等/心动/单曲三态）绿。
+5. **main.rs R2 near_end**：改用 `st.wraps_around()`。
+   验收：8 组合等价单测绿（步骤 1）。
+6. **config.rs R7**：play.mode 帮助改两轴新语法（旧值注明兼容）。
+   验收：`ncm config` 帮助冒烟 + 三绿。
+7. **三绿 + commit push（不发版）**。
+   验收：fmt --check / clippy -D warnings / test 101 passed 0 failed。

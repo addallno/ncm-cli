@@ -88,6 +88,9 @@ pub static NAV_NOTIFY: std::sync::LazyLock<tokio::sync::Notify> =
 pub enum NavCmd {
     /// 洗牌尾部重建（S/Tab 切随机生效时；< > 直跳已挪按键线程，m1191）
     ShuffleTail,
+    /// 跨心动边界（Tab 切入/切出）：guard 暂存原列表待播（entering=true）或
+    /// 恢复原列表（false），丢弃 intelligence 未播推荐（106-B1/B2）
+    HeartSwitch { entering: bool },
 }
 
 /// 播放模式循环轴（m1187-m1190 拍板：两轴拆分，heart 归入 cycle 第 4 态——
@@ -140,6 +143,11 @@ impl Cycle {
             _ => None,
         }
     }
+    /// `shuffle` 维是否被循环轴接受：仅顺序/列表循环（0.4.9 拍板）。
+    /// `effective_shuffle`（含 shuffle 旧值兼容）与 S 键拒绝判定共用此真值表（106-R1）。
+    pub fn supports_shuffle(self) -> bool {
+        matches!(self, Self::Sequential | Self::ListLoop)
+    }
 }
 
 /// 两轴组合态（存储与下发的唯一真值）：cycle 循环轴 × shuffle 随机轴。
@@ -166,7 +174,7 @@ impl PlayState {
     /// shuffle 是否真正生效：心动/单曲循环下**保留但不生效**（intelligence 流
     /// 与 loop-file 吃掉随机语义，按 S 提示无效）
     pub fn effective_shuffle(self) -> bool {
-        self.shuffle && matches!(self.cycle, Cycle::Sequential | Cycle::ListLoop)
+        self.shuffle && self.cycle.supports_shuffle()
     }
     /// Tab 切循环轴（保留 shuffle 态）
     pub fn next_cycle(self) -> Self {
@@ -175,7 +183,7 @@ impl PlayState {
             shuffle: self.shuffle,
         }
     }
-    /// toast/日志显示名：六有效组合沿用旧名（随机播放/随机循环），无效态仅 cycle 名
+    /// toast/日志显示名：随机可生效的组合沿用旧名（随机播放/随机循环），无效态仅 cycle 名
     pub fn name(self) -> &'static str {
         match (self.cycle, self.effective_shuffle()) {
             (Cycle::Sequential, false) => "顺序播放",
@@ -255,6 +263,14 @@ impl PlayState {
         };
         [("shuffle", "no"), ("loop-playlist", lp), ("loop-file", lf)]
     }
+    /// 列表尾回卷语义（Tab 光标定位 / 尾音判定 / `--keep-open` 共用真值表，106-R2）。
+    /// 从 `props()` 同源派生：`loop-playlist=inf` ⟺ 旧 `cycle==ListLoop || effective_shuffle`
+    ///（cycle×shuffle 全部 8 组合下两式恒等，见单测 `wraps_around_matches_legacy`）。
+    pub fn wraps_around(self) -> bool {
+        self.props()
+            .iter()
+            .any(|&(k, v)| k == "loop-playlist" && v == "inf")
+    }
 }
 
 /// 当前播放状态：Tab/S（overlay stdin 线程）写、feed/guard 读、启动初始化写
@@ -308,7 +324,10 @@ pub async fn apply_play_mode(sock: &Path, st: PlayState, req_id: &mut u64) {
     for (k, v) in st.props() {
         *req_id += 1;
         let cmd = serde_json::json!({ "command": ["set_property", k, v] }).to_string();
-        let _ = ipc_send(sock, &cmd).await;
+        if let Err(e) = ipc_send(sock, &cmd).await {
+            // 吞错会让 Tab 后 mpv 属性悄悄不同步（106-B4）：记日志便于排查
+            crate::log::warn("ipc", &format!("apply_play_mode {k}={v} 失败: {e}"));
+        }
     }
 }
 
@@ -427,6 +446,19 @@ pub fn spawn_key_reader(
                     }
                     set_play_state(st);
                     apply_play_mode(&sock, st, &mut req_id).await;
+                    // 跨心动边界：切入时 guard 暂存原列表待播、切出时恢复
+                    //（106-B1/B2：不再静默清空 pending，可逆）
+                    if before.cycle != Cycle::Heart && st.cycle == Cycle::Heart {
+                        nav.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push_back(NavCmd::HeartSwitch { entering: true });
+                        NAV_NOTIFY.notify_one();
+                    } else if before.cycle == Cycle::Heart && st.cycle != Cycle::Heart {
+                        nav.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push_back(NavCmd::HeartSwitch { entering: false });
+                        NAV_NOTIFY.notify_one();
+                    }
                     // shuffle 从「无效/关」→「生效」的边界才洗尾部（mpv shuffle 恒
                     // no #26，随机由 ncm 侧洗牌重建 mpv 尾部同序）；不像旧版每次
                     // 进随机态都重洗——切回再切到不打乱已洗的尾部
@@ -442,9 +474,14 @@ pub fn spawn_key_reader(
                 b'S' => {
                     // S 随机开关（m1187 拍板：与循环轴独立的第二快捷键）
                     let before = play_state();
-                    if matches!(before.cycle, Cycle::SingleLoop | Cycle::Heart) {
-                        // 心动/单曲循环下 shuffle 保留但不生效，按键只提示不翻转
-                        feedback("当前循环模式下随机无效");
+                    if !before.cycle.supports_shuffle() {
+                        // 心动/单曲循环下 shuffle 保留但不生效，按键只提示不翻转；
+                        // 文案按 cycle 区分（106-B6）：用户需知道是哪个轴拒绝了随机
+                        feedback(if before.cycle == Cycle::Heart {
+                            "心动模式下随机无效（推荐流自带随机）"
+                        } else {
+                            "单曲循环下随机无效"
+                        });
                         continue;
                     }
                     let st = PlayState::new(before.cycle, !before.shuffle);
@@ -2091,5 +2128,48 @@ mod tests {
         let (_, (main, sub)) = current_line(std::slice::from_ref(&t), 0, 5.0).unwrap();
         assert_eq!(main, "占位歌名");
         assert!(sub.is_none());
+    }
+
+    #[test]
+    fn supports_shuffle_truth_table() {
+        // 106-R1：真值表唯一来源——顺序/列表循环可随机，单曲循环/心动拒绝
+        assert!(Cycle::Sequential.supports_shuffle());
+        assert!(Cycle::ListLoop.supports_shuffle());
+        assert!(!Cycle::SingleLoop.supports_shuffle());
+        assert!(!Cycle::Heart.supports_shuffle());
+        // effective_shuffle = shuffle && supports_shuffle（cycle×shuffle 8 组合全覆盖）
+        for cycle in [
+            Cycle::Sequential,
+            Cycle::ListLoop,
+            Cycle::SingleLoop,
+            Cycle::Heart,
+        ] {
+            for shuffle in [false, true] {
+                let st = PlayState::new(cycle, shuffle);
+                assert_eq!(
+                    st.effective_shuffle(),
+                    shuffle && cycle.supports_shuffle(),
+                    "{cycle:?} shuffle={shuffle}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wraps_around_matches_legacy_near_end() {
+        // 106-R2：wraps_around（props 同源派生）≡ 旧 near_end 条件
+        // `cycle==ListLoop || effective_shuffle`，cycle×shuffle 全部 8 组合恒等
+        for cycle in [
+            Cycle::Sequential,
+            Cycle::ListLoop,
+            Cycle::SingleLoop,
+            Cycle::Heart,
+        ] {
+            for shuffle in [false, true] {
+                let st = PlayState::new(cycle, shuffle);
+                let legacy = cycle == Cycle::ListLoop || st.effective_shuffle();
+                assert_eq!(st.wraps_around(), legacy, "{cycle:?} shuffle={shuffle}");
+            }
+        }
     }
 }
