@@ -193,6 +193,7 @@ enum Commands {
         file: Option<PathBuf>,
         /// 段落选举（逗号分多段按书写序拼接）：N 前 N、A-B 区间、A* 到尾、
         /// $N 末尾 N、~块 反转、* 全部（如 2-47,~30、*9,16*）
+        /// 段尾可加 [search:词] 内容过滤、[dur:1h] 时长截断
         #[arg(help_heading = "队列", short = 'r', long = "range", alias = "limit",
             default_value = "0", value_parser = model::parse_range, value_name = "range")]
         limit: model::RangeSpec,
@@ -491,7 +492,7 @@ struct DownloadArgs {
     /// 机器可读的 JSON 输出
     #[arg(long)]
     json: bool,
-    /// 按编号选择要下载的项：1,3、5-8、1-、all
+    /// 按编号选择要下载的项：1,3、5-8、1-、all，可加 [search:词]/[dur:1h] 修饰
     #[arg(value_name = "n", help_heading = "选择", short = 'd', long)]
     download: Option<String>,
     /// 并发下载数，未指定回退 config download.jobs
@@ -1643,56 +1644,73 @@ fn is_target_like(t: &str) -> bool {
 }
 
 /// 选择器解析：`all` / 单号 `3` / 列表 `1,3` / 范围 `5-8`、`1-`（到末尾）、`-3`（开头到 3）
+/// 修饰（m1177）：整串提取全部 `[...]` 组先于 token 切分（括号内可含空格/逗号），
+/// 作用于整个选择结果，如 `all[search:live]`、`1,3[dur:1h]`
 fn pick_items(items: &[Value], selector: &str) -> Result<Vec<Value>> {
-    if selector.eq_ignore_ascii_case("all") {
-        return Ok(items.to_vec());
-    }
-    let n = items.len();
-    let mut picked = Vec::new();
-    // 已选曲 id 集合：重复编号/范围重叠去重 O(1)（原先每次线性扫 picked = O(k²)）
-    let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
-    for token in selector.split([',', ' ']) {
-        let t = token.trim();
-        if t.is_empty() {
-            continue;
-        }
-        let (lo, hi) = match t.split_once('-') {
-            // 范围：`5-8` / `1-`（到末尾）/ `-3`（开头到 3）
-            Some((a, b)) => {
-                let lo = if a.is_empty() {
-                    1
-                } else {
-                    a.parse::<usize>()
-                        .map_err(|_| anyhow::anyhow!("无效编号: {a}"))?
-                };
-                let hi = if b.is_empty() {
-                    n
-                } else {
-                    b.parse::<usize>()
-                        .map_err(|_| anyhow::anyhow!("无效编号: {b}"))?
-                };
-                (lo, hi)
+    let (sel, mods) = model::extract_mods(selector).map_err(|e| anyhow::anyhow!(e))?;
+    let sel = sel.trim();
+    let mut picked = if sel.eq_ignore_ascii_case("all") || (sel.is_empty() && !mods.is_empty()) {
+        items.to_vec()
+    } else {
+        let n = items.len();
+        let mut picked = Vec::new();
+        // 已选曲 id 集合：重复编号/范围重叠去重 O(1)（原先每次线性扫 picked = O(k²)）
+        let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        for token in sel.split([',', ' ']) {
+            let t = token.trim();
+            if t.is_empty() {
+                continue;
             }
-            None => {
-                let v = t
-                    .parse::<usize>()
-                    .map_err(|_| anyhow::anyhow!("无效编号: {t}"))?;
-                (v, v)
+            let (lo, hi) = match t.split_once('-') {
+                // 范围：`5-8` / `1-`（到末尾）/ `-3`（开头到 3）
+                Some((a, b)) => {
+                    let lo = if a.is_empty() {
+                        1
+                    } else {
+                        a.parse::<usize>()
+                            .map_err(|_| anyhow::anyhow!("无效编号: {a}"))?
+                    };
+                    let hi = if b.is_empty() {
+                        n
+                    } else {
+                        b.parse::<usize>()
+                            .map_err(|_| anyhow::anyhow!("无效编号: {b}"))?
+                    };
+                    (lo, hi)
+                }
+                None => {
+                    let v = t
+                        .parse::<usize>()
+                        .map_err(|_| anyhow::anyhow!("无效编号: {t}"))?;
+                    (v, v)
+                }
+            };
+            if lo < 1 || hi > n || lo > hi {
+                bail!("选择超出范围: {t}（共 {n} 条）");
             }
-        };
-        if lo < 1 || hi > n || lo > hi {
-            bail!("选择超出范围: {t}（共 {n} 条）");
-        }
-        for idx in lo..=hi {
-            let item = &items[idx - 1];
-            // 无 id 的项无法进集合：保守每次都收（不误删）
-            if item["id"].as_u64().is_none_or(|id| seen.insert(id)) {
-                picked.push(item.clone());
+            for idx in lo..=hi {
+                let item = &items[idx - 1];
+                // 无 id 的项无法进集合：保守每次都收（不误删）
+                if item["id"].as_u64().is_none_or(|id| seen.insert(id)) {
+                    picked.push(item.clone());
+                }
             }
         }
-    }
-    if picked.is_empty() {
-        bail!("未选择任何结果");
+        if picked.is_empty() {
+            bail!("未选择任何结果");
+        }
+        picked
+    };
+    // 修饰过滤（m1177）：search/dur 依次应用；滤空给专属报错
+    if !mods.is_empty() {
+        let n = picked.len();
+        let idx = model::mod_reduce((1..=n).collect(), &picked, &mods);
+        if idx.len() != n {
+            picked = idx.into_iter().map(|i| picked[i - 1].clone()).collect();
+        }
+        if picked.is_empty() {
+            bail!("修饰后无匹配结果");
+        }
     }
     Ok(picked)
 }
@@ -5634,6 +5652,56 @@ mod shuffle_tests {
         }
         assert_eq!(a2, b);
         assert_ne!(a2, a, "16 元素洗牌应改变顺序（概率极低）");
+    }
+}
+
+#[cfg(test)]
+mod pick_items_tests {
+    use super::*;
+
+    fn items() -> Vec<Value> {
+        vec![
+            serde_json::json!({"id": 1, "name": "晴天", "ar": [{"name": "周杰伦"}], "dt": 40000}),
+            serde_json::json!({"id": 2, "name": "Live版", "ar": [{"name": "张三"}], "dt": 40000}),
+            serde_json::json!({"id": 3, "name": "夜曲", "ar": [{"name": "周杰伦"}], "dt": 40000}),
+        ]
+    }
+
+    fn ids(v: &[Value]) -> Vec<u64> {
+        v.iter().map(|x| x["id"].as_u64().unwrap()).collect()
+    }
+
+    /// m1177 `-d` 选择器修饰：整串提取、作用于选择结果、滤空专属报错
+    #[test]
+    fn pick_with_mods() {
+        let it = items();
+        // 无修饰回归
+        assert_eq!(ids(&pick_items(&it, "1,3").unwrap()), vec![1, 3]);
+        assert_eq!(ids(&pick_items(&it, "all").unwrap()), vec![1, 2, 3]);
+        // all + 内容过滤（括号内空格不破 token 切分）
+        assert_eq!(
+            ids(&pick_items(&it, "all[search:live 版]").unwrap()),
+            vec![2]
+        );
+        // 裸修饰 = 作用全部
+        assert_eq!(
+            ids(&pick_items(&it, "[search:周杰伦]").unwrap()),
+            vec![1, 3]
+        );
+        // 单号 + 修饰：段外语义=先选后滤
+        assert_eq!(ids(&pick_items(&it, "3[search:夜曲]").unwrap()), vec![3]);
+        let err = pick_items(&it, "3[search:晴天]").unwrap_err().to_string();
+        assert!(err.contains("修饰后无匹配"), "got: {err}");
+        // dur 预算：全选 120s、预算 30s → 只收首首
+        assert_eq!(ids(&pick_items(&it, "all[dur:30s]").unwrap()), vec![1]);
+        // 错误路径
+        let err = pick_items(&it, "all[search:x").unwrap_err().to_string();
+        assert!(err.contains("未闭合"), "got: {err}");
+        let err = pick_items(&it, "all[foo:1]").unwrap_err().to_string();
+        assert!(err.contains("未知修饰符"), "got: {err}");
+        // 既有错误回归
+        let err = pick_items(&it, "9").unwrap_err().to_string();
+        assert!(err.contains("选择超出范围"), "got: {err}");
     }
 }
 

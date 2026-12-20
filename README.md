@@ -7,7 +7,7 @@
 - **浏览 / 下载分工**：`search` `list` `daily` `pl list` `recommend` 只负责看
   （表格 / `--json`），`download`（别名 `dl`）是唯一下载入口；
   `-d 1,3,5-8/all/1-` 选择器只在 `download` 出现，TTY 下没给 `-d` 会交互选编号
-  （回车仅列出）
+  （回车仅列出），可加 `[search:词]`/`[dur:1h]` 修饰过滤
 - **多类型搜索 / 首页推荐**：`ncm search -t song,playlist,...` 逗号分隔多类型
   （数字与英文别名可混用），一张统一表 + 「类型」列；`ncm recommend` 默认只列
   每日推荐歌曲，`-t daily,toplist,fm,radar` 选推荐位；直接 `ncm info playlist <ID>` 浏览、
@@ -30,7 +30,8 @@
   自适应截行（窄屏不换行叠影）；原文与译文分两行显示（line1 时间+原文，
   line2 译文 dim）；**分批取址**：先播前 6 首，后续随播随取新链接
   （网易直链约 10 分钟过期，全量预取会导致长队列后段 403 雪崩）；`--save -o 目录`
-  先下载到本地再播本地文件；`--shuffle` 洗牌、`-r` 段落选举（多段/末尾/反转，见下）、`--json` 输出队列；
+  先下载到本地再播本地文件；`-r` 段落选举（多段/末尾/反转/`[search:]`/`[dur:]` 修饰，见下）、
+  `-T` 模式两轴、`--json` 输出队列；
   播放器参数经 `--` 透传（mpv 需 `=` 形式）：`ncm play 晴天 -- --volume=60 --ao=alsa`；
   mpv 日志经管道过滤：error/音频设备等有用行打成 dim toast（`♪ 音量 60%`/`♪ 速度 1.50x`
   经 IPC 轮询），memfd/ipc 杂散与 info 行不打乱歌词底行，`播放完毕 · N 首` 含续喂数
@@ -102,11 +103,11 @@ ncm info mv 5432915 --play               # MV 详情并交给 mpv 播放
 ncm download --daily -d all           # 每日推荐全部下载
 ncm recommend                       # 首页推荐（默认只列每日推荐歌曲）
 ncm recommend -t toplist,fm -n 20   # 追加榜单与私人FM（见推荐位表）
-ncm play --daily --shuffle            # 随机队列播每日推荐
+ncm play --daily -T shuffle            # 随机队列播每日推荐
 ncm play --roam                       # 私人漫游：FM 歌单 + 无限续播
 ncm play 晴天 -r 5                  # 搜索最相关 5 首连播
 ncm play "晴天" "七里香"              # 多目标按序拼接（daily/roam 现为 --daily/--roam 标志）
-ncm play -f queue.txt --shuffle     # 文件列表（每行一个目标，# 注释）
+ncm play -f queue.txt -T shuffle     # 文件列表（每行一个目标，# 注释）
 ncm play 401722227 --quality lossless --save -o ~/music
 ncm play <歌单链接> --json          # 只输出播放队列 JSON
 ncm info song 晴天                       # 歌曲详情
@@ -191,6 +192,18 @@ ncm recommend -t fm,radar
 
 `~` = 反转块（对称索引，块内仍升序）；shell 里 `$` 开头的段落需单引号包裹
 （如 `ncm play 晴天 -r '$3,^2'`）。
+
+段尾可加**修饰符**，先段选择与反转、再按书写序依次应用：
+
+| 写法 | 含义 |
+|------|------|
+| `[search:词]` | 内容过滤：歌名+歌手+专辑子串匹配，大小写不敏感，多词空格分隔须同时命中 |
+| `[dur:1h30m]` | 时长预算：按播放序累计到预算即止，末首可越界（h/m/s 可组合） |
+
+修饰附着段尾（`2-47[search:live]`），不写段 = 作用全部（`[search:live]`），
+多段可各带各的（`1-5[search:live],~3[dur:30m]`）；`download -d` 同语法、
+作用于整个选择结果（`all[search:live]`）。`[]` 在 shell 里可能被通配展开，
+建议整体单引号包裹。
 
 常用选项（`ncm download --help` 全量，别名 `ncm dl`）：
 

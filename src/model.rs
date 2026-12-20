@@ -196,6 +196,8 @@ fn parse_target(target: &str) -> Result<(&'static str, String, bool)> {
 /// 段：`N`/`-N`/`^N`/`*N` 前 N、`A-B` 区间、`A*`/`A-`/`A$` 到尾、
 /// `*`/`^-$` 全部、`^`/`$` 单点、`$N` 末尾 N；运算：`,` 多段
 ///（书写序=播放序、先写先得去重）、`~块` 对称反转（i→L+1-i，块内升序）。
+/// 段尾修饰（m1177 第一批）：`[search:词]` 内容过滤、`[dur:1h]` 时长截断，
+/// 裸 `[...]` = 作用全部；先段选择与反转，再按书写序依次应用修饰。
 /// breaking（m1334）：`,` 不再是区间分隔（旧 `10,30`=10到30 → 现=前10并前30）
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct RangeSpec {
@@ -206,6 +208,17 @@ pub struct RangeSpec {
 struct Seg {
     block: Block,
     rev: bool,
+    /// 段尾修饰符（书写序；apply 在段选择+反转后依次过滤）
+    mods: Vec<Modifier>,
+}
+
+/// 选举修饰符（m1177 第一批：`[search:]` 内容过滤、`[dur:]` 时长预算）
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Modifier {
+    /// 关键词 AND 匹配（解析时已小写）：歌名+歌手+专辑子串
+    Search(Vec<String>),
+    /// 时长预算（秒）：按播放序累计，未达预算即收（末首可越界、保底 1 首）
+    Dur(u64),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -277,6 +290,10 @@ impl RangeSpec {
                 idx = idx.into_iter().map(|i| l + 1 - i).collect();
                 idx.sort_unstable();
             }
+            // 段尾修饰（m1177）：段选择+反转后按书写序过滤，再去重并集
+            if !seg.mods.is_empty() {
+                idx = mod_reduce(idx, songs, &seg.mods);
+            }
             for i in idx {
                 if seen.insert(i) {
                     order.push(i);
@@ -293,31 +310,50 @@ impl RangeSpec {
 }
 
 /// 解析 `-r`/`-n` 选举值（clap value_parser，m1334 定稿语法）：
-/// 段以 `,` 分隔按书写序拼接；段内 `N`/`-N`/`^N`/`*N` 前 N、`A-B` 区间、
-/// `A*`/`A-`/`A$` 到尾、`*` 全部、`^`/`$` 单点、`$N` 末尾 N、`~块` 反转
+/// 段以 `,` 分隔按书写序拼接（bracket-aware，`[search:a,b]` 内逗号不切）；
+/// 段内 `N`/`-N`/`^N`/`*N` 前 N、`A-B` 区间、`A*`/`A-`/`A$` 到尾、
+/// `*` 全部、`^`/`$` 单点、`$N` 末尾 N、`~块` 反转、段尾 `[...]` 修饰（m1177）
 pub fn parse_range(s: &str) -> std::result::Result<RangeSpec, String> {
     let whole = s.trim();
     if whole.is_empty() || whole == "0" {
         return Ok(RangeSpec::default()); // 0/空=全部（旧语义兼容）
     }
     let mut segs = Vec::new();
-    for part in whole.split(',') {
+    for part in split_segs(whole) {
         segs.push(parse_seg(part.trim(), whole)?);
     }
     Ok(RangeSpec { segs })
 }
 
-/// 单段解析；`whole` 用于错误文案回显用户原始输入
+/// bracket-aware 逗号切分：`[` `]` 深度为 0 时才切（修饰符内逗号归段内）
+fn split_segs(whole: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    for (i, c) in whole.char_indices() {
+        match c {
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(&whole[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&whole[start..]);
+    parts
+}
+
+/// 单段解析；`whole` 用于错误文案回显用户原始输入。
+/// 顺序：`~` 反转前缀 → 段尾 `[...]` 修饰 → 段体（段体空且有修饰 = 裸修饰作用全部）
 fn parse_seg(p: &str, whole: &str) -> std::result::Result<Seg, String> {
     let bad = || -> String {
         format!(
             "无效段落 {whole:?}：须为 N / A-B / A* / ^ / $ / $N 或 ~块反转，\
-             逗号分多段（如 2-47,~30、*9,16*）"
+             逗号分多段（如 2-47,~30、*9,16*），段尾可加 [search:词] / [dur:1h]"
         )
     };
-    if p.is_empty() {
-        return Err(bad()); // 空段：`10,` / `1,,2`
-    }
     // `~` 反转前缀（m1336：`!` 有逻辑非歧义弃用；A/E 字母端点不采用）；
     // 循环剥离支持 `~~` 双重反转（还原）
     let mut rev = false;
@@ -326,87 +362,154 @@ fn parse_seg(p: &str, whole: &str) -> std::result::Result<Seg, String> {
         rev = !rev;
         p = rest.trim();
     }
-    if p.is_empty() {
-        return Err(bad());
+    // 段尾 [修饰符]（m1177 第一批）：`2-47[search:live]`、裸 `[search:live]`=全部
+    let (body, mods) = strip_trailing_mods(p, whole)?;
+    if body.is_empty() {
+        return if mods.is_empty() {
+            Err(bad()) // 空段：`10,` / `1,,2` / 仅 `~`
+        } else {
+            Ok(Seg {
+                block: Block::All,
+                rev,
+                mods,
+            })
+        };
     }
+    let (block, rev) = parse_block(body, rev, whole)?;
+    Ok(Seg { block, rev, mods })
+}
+
+/// 剥离段尾连续 `[...]` 修饰组（书写序还原）；`whole` 仅用于错误回显
+fn strip_trailing_mods<'a>(
+    p: &'a str,
+    whole: &str,
+) -> std::result::Result<(&'a str, Vec<Modifier>), String> {
+    let mut p = p.trim();
+    if !p.contains('[') && !p.ends_with(']') {
+        return Ok((p, Vec::new())); // 快路径：无修饰
+    }
+    let mut mods = Vec::new();
+    while p.ends_with(']') {
+        let open = p
+            .rfind('[')
+            .ok_or_else(|| format!("无效段落 {whole:?}：多余的 ]"))?;
+        let inner = &p[open + 1..p.len() - 1];
+        mods.push(parse_mod(inner)?);
+        p = p[..open].trim();
+    }
+    if p.contains('[') {
+        return Err(format!("无效修饰符 {whole:?}：[...] 未闭合"));
+    }
+    mods.reverse(); // 剥离自尾部逆序 → 还原书写序
+    Ok((p, mods))
+}
+
+/// 解析单个修饰组内容：`名:值`（search / dur）
+fn parse_mod(inner: &str) -> std::result::Result<Modifier, String> {
+    let (name, val) = inner.split_once(':').ok_or_else(|| {
+        format!("无效修饰符 {inner:?}：须为 名:值 形式（如 [search:live]、[dur:1h30m]）")
+    })?;
+    match name.trim() {
+        "search" => {
+            let terms: Vec<String> = val.split_whitespace().map(|t| t.to_lowercase()).collect();
+            if terms.is_empty() {
+                return Err("search 修饰缺少关键词".into());
+            }
+            Ok(Modifier::Search(terms))
+        }
+        "dur" => Ok(Modifier::Dur(parse_duration(val)?)),
+        other => Err(format!(
+            "未知修饰符 {other:?}：支持 search:关键词 / dur:时长"
+        )),
+    }
+}
+
+/// 时长解析：`1h30m`/`90m`/`45s` 正整数 + h/m/s 单位组合，返回秒
+fn parse_duration(val: &str) -> std::result::Result<u64, String> {
+    let err = || -> String {
+        format!("无效时长 {val:?}：须为正整数 + h/m/s 单位组合（如 1h30m、90m、45s）")
+    };
+    let mut total: u64 = 0;
+    let mut num = String::new();
+    let mut any = false;
+    for c in val.trim().chars() {
+        if c.is_ascii_digit() {
+            num.push(c);
+        } else if matches!(c, 'h' | 'm' | 's') {
+            let n: u64 = num.parse().map_err(|_| err())?;
+            num.clear();
+            total += n * match c {
+                'h' => 3600,
+                'm' => 60,
+                _ => 1,
+            };
+            any = true;
+        } else {
+            return Err(err());
+        }
+    }
+    if !num.is_empty() || !any || total == 0 {
+        return Err(err()); // 尾部裸数字 / 空 / 非正
+    }
+    Ok(total)
+}
+
+/// 段体解析（不含 `~` 与修饰符）：返回 (块, 生效后的 rev)
+fn parse_block(p: &str, rev: bool, whole: &str) -> std::result::Result<(Block, bool), String> {
+    let bad = || -> String {
+        format!(
+            "无效段落 {whole:?}：须为 N / A-B / A* / ^ / $ / $N 或 ~块反转，\
+             逗号分多段（如 2-47,~30、*9,16*），段尾可加 [search:词] / [dur:1h]"
+        )
+    };
     // 全部 / 单点锚
     if p == "*" || p == "^-$" {
-        return Ok(Seg {
-            block: Block::All,
-            rev,
-        });
+        return Ok((Block::All, rev));
     }
     if p == "^" {
-        return Ok(Seg {
-            block: Block::Span(1, Some(1)),
-            rev,
-        });
+        return Ok((Block::Span(1, Some(1)), rev));
     }
     if p == "$" {
         // 最后 1 首 = 反转(前1)
-        return Ok(Seg {
-            block: Block::Head(1),
-            rev: !rev,
-        });
+        return Ok((Block::Head(1), !rev));
     }
     // `$N` 末尾 N（锚点速记 = `~N`）
     if let Some(rest) = p.strip_prefix('$') {
         let n = parse_idx(rest).ok_or_else(bad)?;
-        return Ok(Seg {
-            block: Block::Head(n),
-            rev: !rev,
-        });
+        return Ok((Block::Head(n), !rev));
     }
     // `-N` 前 N（clap 会把 "-10" 当值传入）
     if let Some(rest) = p.strip_prefix('-') {
         let n: usize = rest.trim().parse().map_err(|_| bad())?;
-        return Ok(Seg {
-            block: if n == 0 { Block::All } else { Block::Head(n) },
-            rev,
-        });
+        return Ok((if n == 0 { Block::All } else { Block::Head(n) }, rev));
     }
     // `^N` / `*N` 前 N
     if let Some(rest) = p.strip_prefix(['^', '*']) {
         let n = parse_idx(rest).ok_or_else(bad)?;
-        return Ok(Seg {
-            block: Block::Head(n),
-            rev,
-        });
+        return Ok((Block::Head(n), rev));
     }
     // 裸 `N` 前 N（m1200 主推形态）
     if let Ok(n) = p.parse::<usize>() {
-        return Ok(Seg {
-            block: if n == 0 { Block::All } else { Block::Head(n) },
-            rev,
-        });
+        return Ok((if n == 0 { Block::All } else { Block::Head(n) }, rev));
     }
     // `A-B` / `A-` / `A-$` 区间（`-` 为唯一区间分隔）
     if let Some((a_s, b_s)) = p.split_once('-') {
         let a = parse_idx(a_s).ok_or_else(bad)?;
         let b_s = b_s.trim();
         if b_s.is_empty() || b_s == "$" {
-            return Ok(Seg {
-                block: Block::Span(a, None),
-                rev,
-            });
+            return Ok((Block::Span(a, None), rev));
         }
         let b = parse_idx(b_s).ok_or_else(bad)?;
         if b < a {
             return Err(format!("段落终点 {b} 小于起点 {a}"));
         }
-        return Ok(Seg {
-            block: Block::Span(a, Some(b)),
-            rev,
-        });
+        return Ok((Block::Span(a, Some(b)), rev));
     }
     // `A*` / `A$` 到尾
     if let Some((a_s, b_s)) = p.split_once('*').or_else(|| p.split_once('$')) {
         if b_s.trim().is_empty() {
             let a = parse_idx(a_s).ok_or_else(bad)?;
-            return Ok(Seg {
-                block: Block::Span(a, None),
-                rev,
-            });
+            return Ok((Block::Span(a, None), rev));
         }
         return Err(bad());
     }
@@ -417,6 +520,85 @@ fn parse_seg(p: &str, whole: &str) -> std::result::Result<Seg, String> {
 fn parse_idx(s: &str) -> Option<usize> {
     let n: usize = s.trim().parse().ok()?;
     (n >= 1).then_some(n)
+}
+
+/// 对索引序列依次应用修饰（m1177 核心）：search=AND 子串过滤保留原序、
+/// dur=按序累计预算截断。`idx` 为 1-based 原始下标（段选择+反转后传入）
+pub fn mod_reduce(mut idx: Vec<usize>, songs: &[Value], mods: &[Modifier]) -> Vec<usize> {
+    for m in mods {
+        match m {
+            Modifier::Search(terms) => idx.retain(|&i| matches_terms(&songs[i - 1], terms)),
+            Modifier::Dur(sec) => {
+                let budget = sec.saturating_mul(1000); // 秒 → 毫秒
+                let mut acc = 0u64;
+                let mut keep = 0usize;
+                for &i in &idx {
+                    if acc >= budget {
+                        break; // 未达预算才收：末首可越界、首首必收（保底 ≥1）
+                    }
+                    acc += dur_ms(&songs[i - 1]);
+                    keep += 1;
+                }
+                idx.truncate(keep);
+            }
+        }
+    }
+    idx
+}
+
+/// 提取字符串中全部 `[...]` 修饰组（`-d` 选择器用：先于 token 切分提取，
+/// 括号内可含空格/逗号）；返回（去修饰串, 修饰符书写序）
+pub fn extract_mods(s: &str) -> Result<(String, Vec<Modifier>), String> {
+    if !s.contains('[') {
+        return Ok((s.to_string(), Vec::new())); // 快路径：无修饰
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut mods = Vec::new();
+    let mut rest = s;
+    while let Some(start) = rest.find('[') {
+        let Some(rel_end) = rest[start..].find(']') else {
+            return Err(format!("无效修饰符 {s:?}：[...] 未闭合"));
+        };
+        let end = start + rel_end;
+        out.push_str(&rest[..start]);
+        mods.push(parse_mod(&rest[start + 1..end])?);
+        rest = &rest[end + 1..];
+    }
+    out.push_str(rest);
+    Ok((out, mods))
+}
+
+/// 歌名+歌手+专辑拼小写 haystack，全部关键词 AND 命中（字段间以 \u{1} 隔断防串词）
+fn matches_terms(v: &Value, terms: &[String]) -> bool {
+    let mut hay = String::new();
+    if let Some(s) = v["name"].as_str() {
+        hay.push_str(&s.to_lowercase());
+        hay.push('\u{1}');
+    }
+    for key in ["ar", "artists"] {
+        if let Some(arr) = v[key].as_array() {
+            for a in arr {
+                if let Some(s) = a["name"].as_str() {
+                    hay.push_str(&s.to_lowercase());
+                    hay.push('\u{1}');
+                }
+            }
+        }
+    }
+    for key in ["al", "album"] {
+        if let Some(s) = v[key]["name"].as_str() {
+            hay.push_str(&s.to_lowercase());
+        }
+    }
+    terms.iter().all(|t| hay.contains(t.as_str()))
+}
+
+/// 曲长毫秒：`dt` 优先、`duration` 兼容，缺失按 0
+fn dur_ms(v: &Value) -> u64 {
+    v["dt"]
+        .as_u64()
+        .or_else(|| v["duration"].as_u64())
+        .unwrap_or(0)
 }
 
 pub async fn resolve_target(
@@ -636,5 +818,118 @@ mod range_tests {
         let mut v2: Vec<Value> = (1..=5).map(|i| json!(i)).collect();
         parse_range("10-").unwrap().apply(&mut v2);
         assert!(v2.is_empty());
+    }
+
+    /// 造曲：name/ar/al/dt 齐全的典型歌单元素
+    fn song(name: &str, artist: &str, ms: u64) -> Value {
+        json!({"name": name, "ar": [{"name": artist}], "al": {"name": "合辑"}, "dt": ms})
+    }
+
+    fn names(v: &[Value]) -> Vec<&str> {
+        v.iter().map(|x| x["name"].as_str().unwrap()).collect()
+    }
+
+    /// m1177 修饰符解析：段尾附着 / 裸修饰 / `~` 组合 / 多段各带各的 / 括号内逗号
+    #[test]
+    fn parse_range_modifiers() {
+        let r = parse_range;
+        // 段尾附着 + 书写序还原（先 search 后 dur）
+        let rs = r("1-10[search:a b][dur:30m]").unwrap();
+        assert_eq!(rs.segs[0].block, Block::Span(1, Some(10)));
+        assert_eq!(
+            rs.segs[0].mods,
+            vec![
+                Modifier::Search(vec!["a".into(), "b".into()]),
+                Modifier::Dur(1800)
+            ]
+        );
+        // 裸修饰 = 作用全部
+        let rs = r("[dur:1h]").unwrap();
+        assert_eq!(rs.segs[0].block, Block::All);
+        assert_eq!(rs.segs[0].mods, vec![Modifier::Dur(3600)]);
+        // `~` + 段尾修饰：反转属段语义，修饰后应用
+        let rs = r("~20[search:x]").unwrap();
+        assert_eq!(rs.segs[0].block, Block::Head(20));
+        assert!(rs.segs[0].rev);
+        // 多段各带各的 + 括号内逗号不切段
+        let rs = r("1-5[search:a,b],~3[dur:2m]").unwrap();
+        assert_eq!(rs.segs.len(), 2);
+        assert_eq!(rs.segs[0].mods, vec![Modifier::Search(vec!["a,b".into()])]);
+        assert_eq!(rs.segs[1].mods, vec![Modifier::Dur(120)]);
+        // 无修饰回归
+        assert_eq!(segs("2-47,~30").len(), 2);
+        assert!(segs("10")[0].0 == Block::Head(10));
+        // 错误路径
+        assert!(r("10[search:x").is_err()); // 未闭合
+        assert!(r("[foo:1]").is_err()); // 未知修饰符
+        assert!(r("[dur:xx]").is_err()); // 非法时长
+        assert!(r("[dur:0s]").is_err()); // 非正时长
+        assert!(r("[dur:1 h]").is_err()); // 时长含空格
+        assert!(r("[search:]").is_err()); // 空关键词
+        assert!(r("[search]").is_err()); // 缺冒号
+        assert!(r("10]").is_err()); // 多余 ]
+        assert!(r("1,,2").is_err()); // 空段回归
+    }
+
+    /// m1177 apply：search 过滤（顺序保留/AND/大小写/字段覆盖）与 dur 预算截断
+    #[test]
+    fn apply_search_and_dur() {
+        let mk = || -> Vec<Value> {
+            vec![
+                song("晴天", "周杰伦", 40_000),
+                song("Live版", "张三", 40_000),
+                song("夜曲", "周杰伦", 40_000),
+                song("live life", "李四", 40_000),
+            ]
+        };
+        // search：命中子集、原序保留、大小写不敏感、歌名字段
+        let mut v = mk();
+        parse_range("[search:live]").unwrap().apply(&mut v);
+        assert_eq!(names(&v), ["Live版", "live life"]);
+        let mut v = mk();
+        parse_range("[search:LIVE]").unwrap().apply(&mut v);
+        assert_eq!(v.len(), 2);
+        // 多词 AND：Live版（名 live + 手 张）命中，live life 无 张
+        let mut v = mk();
+        parse_range("[search:live 张]").unwrap().apply(&mut v);
+        assert_eq!(names(&v), ["Live版"]);
+        // 歌手字段
+        let mut v = mk();
+        parse_range("[search:周杰伦]").unwrap().apply(&mut v);
+        assert_eq!(names(&v), ["晴天", "夜曲"]);
+        // 专辑字段
+        let mut v = mk();
+        parse_range("[search:合辑]").unwrap().apply(&mut v);
+        assert_eq!(v.len(), 4);
+        // dur：60s 预算收 2 首（40+40 越界即止，第 3 首 acc=80≥60 不收）
+        let mut v = mk();
+        parse_range("[dur:1m]").unwrap().apply(&mut v);
+        assert_eq!(names(&v), ["晴天", "Live版"]);
+        // 保底 ≥1 首：预算小于单首时长也收首首
+        let mut v = mk();
+        parse_range("[dur:1s]").unwrap().apply(&mut v);
+        assert_eq!(names(&v), ["晴天"]);
+        // 段级：先选 1-2 段再过滤
+        let mut v = mk();
+        parse_range("1-2[search:live]").unwrap().apply(&mut v);
+        assert_eq!(names(&v), ["Live版"]);
+        // 段级 dur 与反转组合：末 3 首正序里取预算 80s → 2 首
+        let mut v = mk();
+        parse_range("~3[dur:1m20s]").unwrap().apply(&mut v);
+        assert_eq!(names(&v), ["Live版", "夜曲"]);
+        // 滤空不 panic、结果为空
+        let mut v = mk();
+        parse_range("[search:zzz不存在]").unwrap().apply(&mut v);
+        assert!(v.is_empty());
+    }
+
+    /// m1177 fetch_count：修饰不超块右端（段级过滤只需块内数据），裸修饰=全量
+    #[test]
+    fn fetch_count_with_mods() {
+        let fc = |s: &str| parse_range(s).unwrap().fetch_count();
+        assert_eq!(fc("2-47[search:x]"), 47);
+        assert_eq!(fc("10[dur:1h]"), 10);
+        assert_eq!(fc("[search:x]"), 0); // 裸 = Block::All → 全量
+        assert_eq!(fc("1-5[search:a],~3"), 0); // 含反转段 → 全量
     }
 }

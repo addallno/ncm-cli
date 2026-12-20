@@ -37,3 +37,21 @@
 2. 无 `-v` 运行：零日志行；`-v` 下模拟进度期日志（跑带进度的下载）：无拼行。
 3. 播放冒烟（本地 mpv）：按快捷下载键 → 第三行出现「快捷下载 · …」、歌词不被清；下载失败 → 状态栏 toast ×…；播放退出后 sink 移除、下载命令输出照旧。
 4. 非播放 `ncm download` 输出与改前一致（回归）。
+
+---
+
+# PLAN-117 — `[]` 块修饰族第一批（[search:] + [dur:]）
+
+> 来源：TODO 117（2026-12-19 拍板：`[search:]` -r/-d 双域 + `[dur:]` 时长预算）。
+> 一步一验，三绿后中文 commit push → 发版链（攒版含 OC-38）。
+
+1. **model.rs 修饰符解析**：`Modifier{Search(Vec<String>), Dur(u64 秒)}` + `parse_duration`（h/m/s 复合如 `1h30m`，须为正）+ `strip_trailing_mods`（段尾 `[...]` 剥离，未闭合/未知修饰符/非法时长中文报错）+ `parse_range` 逗号切分改 bracket-aware（`[search:a,b]` 不被切开）。
+   验收：新解析单测绿（合法形态 + 4 类错误）。
+2. **model.rs 过滤核心**：`pub fn mod_reduce(idx, songs, mods)`（search=多词 AND 子串、haystack=歌名+歌手+专辑小写；dur=按序累计 `acc_ms < budget*1000` 才收，保底 ≥1 首）+ `RangeSpec::apply` 段级接入（idx 构建+`~` 反转后、去重并集前按书写序应用）；`fetch_count` 不需改（修饰不超块右端）。
+   验收：apply/fetch 新单测绿（段级过滤、顺序、去重互作用、`2-47[search:x]` fetch=47）。
+3. **main.rs `-d` 双域**：`pick_items` 先 `model::extract_mods`（整串提取全部 `[...]` 组，提在 token 切分前 → 括号内可含空格/逗号）→ 选择后 `mod_reduce` 应用 → 滤空 `bail!("修饰后无匹配结果")`。
+   验收：main.rs 新单测绿（`all[search:x]`、`3[...]`、空格关键词、滤空报错、无修饰回归）。
+4. **文档**：-r flag doc 追加修饰符提法（≤1 行风格随现状）、README `-r` 表下补修饰符说明 + `-d` 行提及、Description 有 range 段则同步。
+   验收：help 五路冒烟 + 管道零转义 + 错误路径冒烟（`-r '[search:x'` 未闭合中文短名）。
+5. **三绿 + 实弹冒烟**：`cargo test`/`clippy -D warnings`/`fmt --check`；实开播 `-r '[search:晴天]'` 队列数=匹配数、`-r '[dur:1m]'` 首数与时长合预算、`-d 'all[search:zzz不存在]'` 干净报错零下载。
+6. **commit push → 发版链**：bump 0.4.22 → tag → CI → Deploy → 远端 `--version`。
