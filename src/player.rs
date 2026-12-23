@@ -271,6 +271,13 @@ impl PlayState {
             .iter()
             .any(|&(k, v)| k == "loop-playlist" && v == "inf")
     }
+    /// 按键边界回卷决策（106-B5 拍板：回卷语义下 `<`/`>` 队首队尾由 ncm 接管跳另一端）。
+    /// 仅「纯顺序播放」（非 shuffle 的 Sequential）保持 mpv weak 停尾语义；
+    /// 列表循环/单曲循环/心动/顺序+随机均回卷——列表循环队尾不回卷与单曲循环
+    /// 队尾卡死是审计点名的两处症状。
+    pub fn edge_wrap(self) -> bool {
+        self.wraps_around() || self.cycle != Cycle::Sequential
+    }
 }
 
 /// 当前播放状态：Tab/S（overlay stdin 线程）写、feed/guard 读、启动初始化写
@@ -536,7 +543,24 @@ pub fn spawn_key_reader(
                             // 发送失败不回退 mpv：guard 下轮读到未变 pos 自然继续，
                             // 罕见的目标漂移由对账校准
                         }
-                        // 队首/位置未知：交回 mpv 默认行为
+                        // 队首（106-B5 拍板）：回卷语义下 ncm 接管跳队尾；
+                        // 纯顺序或单曲队列（分批窗口期无处可卷）保持 mpv weak
+                        Some(0) if play_state().edge_wrap() => {
+                            let qlen = queue.read().unwrap_or_else(|e| e.into_inner()).len();
+                            if qlen > 1 {
+                                let p = qlen - 1;
+                                crate::log::info("key", &format!("◀ 回退 0→{p}（回卷）"));
+                                feedback_hold("◀ 回退");
+                                let cmd = serde_json::json!({
+                                    "command": ["playlist-play-index", p]
+                                })
+                                .to_string();
+                                if ipc_send(&sock, &cmd).await.is_ok() {
+                                    feedback_clear_hold();
+                                }
+                            }
+                        }
+                        // 位置未知或非回卷：交回 mpv 默认行为
                         _ => {
                             let cmd = serde_json::json!({"command": ["keypress", "<"]}).to_string();
                             let _ = ipc_send(&sock, &cmd).await;
@@ -568,7 +592,18 @@ pub fn spawn_key_reader(
                             // 发送失败不回退 mpv：guard 下轮读到未变 pos 自然继续，
                             // 罕见的目标漂移由对账校准
                         }
-                        // 队尾/位置未知：交回 mpv 默认行为（不回卷）
+                        // 队尾（106-B5 拍板）：回卷语义下 ncm 接管回卷队首；
+                        // 纯顺序或单曲队列（分批窗口期无处可卷）保持 mpv weak
+                        Some(p) if p >= 0 && qlen > 1 && play_state().edge_wrap() => {
+                            crate::log::info("key", &format!("▶ 下一曲 {p}→0（回卷）"));
+                            feedback_hold("▶ 下一曲");
+                            let cmd = serde_json::json!({ "command": ["playlist-play-index", 0] })
+                                .to_string();
+                            if ipc_send(&sock, &cmd).await.is_ok() {
+                                feedback_clear_hold();
+                            }
+                        }
+                        // 位置未知或非回卷：交回 mpv 默认行为（不回卷）
                         _ => {
                             let cmd = serde_json::json!({"command": ["keypress", ">"]}).to_string();
                             let _ = ipc_send(&sock, &cmd).await;
@@ -2169,6 +2204,24 @@ mod tests {
                 let st = PlayState::new(cycle, shuffle);
                 let legacy = cycle == Cycle::ListLoop || st.effective_shuffle();
                 assert_eq!(st.wraps_around(), legacy, "{cycle:?} shuffle={shuffle}");
+            }
+        }
+    }
+
+    #[test]
+    fn edge_wrap_only_pure_sequential_is_false() {
+        // 106-B5 拍板：仅纯顺序（非 shuffle 的 Sequential）保持 mpv 停尾，
+        // 其余 7 组合（列表循环/单曲循环/心动/顺序+随机）按键边界均由 ncm 回卷
+        for cycle in [
+            Cycle::Sequential,
+            Cycle::ListLoop,
+            Cycle::SingleLoop,
+            Cycle::Heart,
+        ] {
+            for shuffle in [false, true] {
+                let st = PlayState::new(cycle, shuffle);
+                let expect = !(cycle == Cycle::Sequential && !shuffle);
+                assert_eq!(st.edge_wrap(), expect, "{cycle:?} shuffle={shuffle}");
             }
         }
     }

@@ -4842,8 +4842,9 @@ async fn guard_loop(
     let mut was_aligned = true; // 上轮对齐态：漂移提示只在状态迁移时报一次
     let mut last_sample_at = tokio::time::Instant::now(); // 上次等长抽检时刻（#20）：启动 60s 后才首抽，防 srcs 未填满误报
     let mut last_logged_pos: i64 = -2; // 上次入日志的 pos（-2=哨兵）：pos 变化=切曲事件
-                                       // insert-at 能力判定：发送成功但复读长度零变化连续 3 次 = mpv 无此子命令
-                                       //（0.37 回 invalid parameter 且 ipc_send 不读响应，旧版会无限重试刷屏）
+    let mut started: usize = 0; // 累计开始播放曲数（含回卷重播；106-B7 达量即停判据）
+                                // insert-at 能力判定：发送成功但复读长度零变化连续 3 次 = mpv 无此子命令
+                                //（0.37 回 invalid parameter 且 ipc_send 不读响应，旧版会无限重试刷屏）
     let mut insert_no_effect: u32 = 0;
     let mut insert_unsupported = false; // 判定后停止对账重试（refresh_supported 同步关闭保鲜）
     let mut last_halted_log = tokio::time::Instant::now(); // halted 状态行 60s 去抖
@@ -4894,6 +4895,19 @@ async fn guard_loop(
             log::info("guard", &format!("pos → {pos}（count={count}）"));
             // 歌真正切过去：切曲反馈（◀ 回退/▶ 下一曲）此刻淡出（m0133）
             player::feedback_clear_hold();
+            // 106-B7 达量即停（拍板）：本曲是第 started 首——第 n+1 首开始时
+            // 前 n 首已完整播过，发 quit 走既有优雅收尾；USER_QUIT 置位防
+            // respawn 重试（q 键同语义）。非回卷模式 mpv 播完自然退，不触发。
+            started += 1;
+            if play_limit > 0 && started > play_limit {
+                log::info(
+                    "guard",
+                    &format!("达量 -n {play_limit}：已开始第 {started} 首，退出"),
+                );
+                player::USER_QUIT.store(true, std::sync::atomic::Ordering::Relaxed);
+                let _ = player::ipc_send(&sock, r#"{"command":["quit"]}"#).await;
+                continue; // 等 mpv 退出走既有收尾，本轮重活免跑
+            }
         }
         // 导航轮标记：消费到跳转/洗牌请求时置位——本轮跳过对账/保鲜等重活，
         // 自唤醒下轮拿新鲜 pos（navs 前移到对账之前是切曲延迟的主修，m1191）

@@ -76,3 +76,12 @@
    验收：`ncm config` 帮助冒烟 + 三绿。
 7. **三绿 + commit push（不发版）**。
    验收：fmt --check / clippy -D warnings / test 101 passed 0 failed。
+
+## 第二批（2026-12-23 拍板：B5=ncm 接管回卷、B7=达量即停）
+
+8. **player.rs B5**：`PlayState::edge_wrap()`（仅纯顺序 false）+ 按键线程 `<` 队首/`>` 队尾回卷臂（`playlist-play-index`，qlen>1 守卫）。
+   验收：`edge_wrap_only_pure_sequential_is_false` 8 组合绿；实弹 `▶ 1→0（回卷）`/`◀ 0→1（回卷）`。
+9. **main.rs B7**：guard `started` 计数 + pos 变化处达量 quit（USER_QUIT 置位防 respawn）。
+   实弹：`达量 -n 3：已开始第 4 首，退出` exit=0。
+10. **三绿 + commit push（攒版不发）**。
+    验收：fmt/clippy/test 102 passed 0 failed。
