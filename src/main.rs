@@ -2698,7 +2698,7 @@ async fn run(cli: Cli) -> Result<i32> {
             // 推荐以起始曲为种子做偏向，不随后续当前曲漂移
             player::set_loves(is_loves_playlist);
             if init_state.cycle == player::Cycle::Heart && !is_loves_playlist {
-                bail!("心动模式只能在「我喜欢的音乐」歌单开启，当前列表：{desc}");
+                bail!("心动模式仅支持「我喜欢的音乐」歌单，当前列表：{desc}");
             }
             if is_loves_playlist {
                 let pid = descs
@@ -2748,9 +2748,7 @@ async fn run(cli: Cli) -> Result<i32> {
             // 随机模式入队洗牌（#26）：mpv shuffle 恒 no，入队序 = mpv 序保持同序；
             // Tab 运行期切随机走 guard ShuffleTail（洗尾部+重建 mpv 尾部）
             if init_state.effective_shuffle() && songs.len() > 1 {
-                for (i, j) in shuffle_swaps(songs.len()) {
-                    songs.swap(i, j);
-                }
+                shuffle_slice(&mut songs);
             }
             let tracks: Vec<Track> = songs.iter().map(Track::from_json).collect();
             let total = tracks.len();
@@ -3032,10 +3030,11 @@ async fn run(cli: Cli) -> Result<i32> {
             ui::blank();
             ui::step(&format!("播放 · {desc}"));
             ui::kv("队列", &format!("{n_queue} 首 · {prog}"));
-            // 开播异步展示当前曲热度：红心状态 + 评论总数（不阻塞开播，
-            // 查到后经 toast 在第二行短暂显示；匿名时仅评论数）
-            // 红心状态受 play.show-liked 门控（关闭时免 3 次 API）；红心歌单
-            // 模式下歌单内即已收藏，直接显示不查接口
+            ui::kv("模式", init_state.name()); // 106-D7：启动显示初始模式（两轴态）
+                                               // 开播异步展示当前曲热度：红心状态 + 评论总数（不阻塞开播，
+                                               // 查到后经 toast 在第二行短暂显示；匿名时仅评论数）
+                                               // 红心状态受 play.show-liked 门控（关闭时免 3 次 API）；红心歌单
+                                               // 模式下歌单内即已收藏，直接显示不查接口
             #[cfg(unix)]
             {
                 let info_ncm = ncm.clone();
@@ -4958,15 +4957,10 @@ async fn guard_loop(
                         if start >= s.len() {
                             continue; // 全部在播或空队列：无尾可洗
                         }
-                        for (i, j) in shuffle_swaps(s.len() - start) {
-                            s.swap(start + i, start + j);
-                            // q 平行跟随（同一交换序列）；q 异常短于 s 时越界侧
-                            // 不换（正常 feed 两结构同步 push，恒等长）
-                            let (a, b) = (start + i, start + j);
-                            if a < q.len() && b < q.len() {
-                                q.swap(a, b);
-                            }
-                        }
+                        // 尾部双数组同一序列洗牌（106-R4 shuffle_pair；q 短于 s 时
+                        // 空尾全跳过，保持「q 平行跟随、越界不换」守卫语义）
+                        let q_off = start.min(q.len());
+                        shuffle_pair(&mut s[start..], &mut q[q_off..]);
                         s[start..].iter().map(|x| x.loc().to_string()).collect()
                     };
                     // 先 append 洗牌后的新尾——append 全 mpv 版本支持且 feed 续入
@@ -5684,6 +5678,26 @@ async fn guard_loop(
 /// Fisher-Yates 交换序列（时间种子 xorshift64*，无外部 rand 依赖）：返回交换对
 /// 列表——同一序列可对多个平行数组复用（ShuffleTail 的 srcs/queue 同步洗牌），
 /// 也可直接对切片逐对 swap（入队洗牌）（#26：随机一律 ncm 侧，mpv shuffle 恒 no）
+/// 对切片整体应用洗牌交换序列（106-R4：启动入队洗牌与 ShuffleTail 尾部洗牌
+/// 共用 shuffle_swaps 生成器——两处场景不同但置换本体同一）
+fn shuffle_slice<T>(items: &mut [T]) {
+    for (i, j) in shuffle_swaps(items.len()) {
+        items.swap(i, j);
+    }
+}
+
+/// 对两个平行切片应用同一洗牌交换序列（106-R4：ShuffleTail 洗 srcs+queue 尾部）。
+/// b 允许较短（越界对跳过）：正常 feed 两结构同步 push 恒等长，异常短时
+/// 保持「q 平行跟随、越界不换」的既有守卫语义
+fn shuffle_pair<T, U>(a: &mut [T], b: &mut [U]) {
+    for (i, j) in shuffle_swaps(a.len()) {
+        a.swap(i, j);
+        if i < b.len() && j < b.len() {
+            b.swap(i, j);
+        }
+    }
+}
+
 fn shuffle_swaps(len: usize) -> Vec<(usize, usize)> {
     let mut seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -5731,6 +5745,35 @@ mod shuffle_tests {
         }
         assert_eq!(a2, b);
         assert_ne!(a2, a, "16 元素洗牌应改变顺序（概率极低）");
+    }
+
+    /// 106-R4：shuffle_pair 对平行数组应用同序列（ShuffleTail srcs+queue 同步假设），
+    /// b 较短时越界对跳过（q 平行跟随守卫）
+    #[test]
+    fn shuffle_pair_keeps_parallel_sync_and_short_b_guard() {
+        let base: Vec<u32> = (0..16).collect();
+        let mut a1 = base.clone();
+        let mut b1 = base.clone();
+        super::shuffle_pair(&mut a1, &mut b1);
+        assert_eq!(a1, b1, "等长平行数组同序");
+        assert_ne!(a1, base, "16 元素洗牌应改变顺序（概率极低）");
+        // b 短于 a：不 panic、b 元素不丢
+        let mut short: Vec<u32> = (0..5).collect();
+        let orig_short = short.clone();
+        super::shuffle_pair(&mut a1, &mut short);
+        let mut sorted = short.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, orig_short, "短 b 不丢项");
+    }
+
+    /// 106-R4：shuffle_slice = 单数组整体洗牌（启动入队路径），结果是置换
+    #[test]
+    fn shuffle_slice_is_permutation() {
+        let mut v: Vec<u32> = (0..32).collect();
+        super::shuffle_slice(&mut v);
+        let mut sorted = v.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..32).collect::<Vec<_>>(), "不丢不重");
     }
 }
 

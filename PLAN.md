@@ -85,3 +85,14 @@
    实弹：`达量 -n 3：已开始第 4 首，退出` exit=0。
 10. **三绿 + commit push（攒版不发）**。
     验收：fmt/clippy/test 102 passed 0 failed。
+
+## 第三批（2026-12-23：R3/R4 去重 + D2/D7/D9 低成本项）
+
+11. **player.rs R3**：`PlayState::enters_shuffle(before)` 合一 Tab/S ShuffleTail 触发判据。
+    验收：`enters_shuffle_only_on_false_to_true` 8×8 迁移矩阵绿。
+12. **main.rs R4**：`shuffle_slice`（启动入队）+ `shuffle_pair`（ShuffleTail 双数组，短 b 越界守卫）。
+    验收：`shuffle_pair_keeps_parallel_sync_and_short_b_guard`、`shuffle_slice_is_permutation` 绿。
+13. **D2/D7/D9**：心动校验文案统一、启动 `模式 {name}` 行、`<`/`>` 改 `ipc_get_many([pos, count])` 同源 mpv 实况。
+    验收：冒烟 `模式  列表循环` + `▶ 1→0（回卷）`（mcount=2 窗口期 D9 实证）+ `◀ 0→2（回卷）`。
+14. **结论记录**：B8/R5/D1/D3/D4/D5/D6 关闭（理由入 TODO）、R6/D8 留待、B7 快速按键漏计限制记录。
+    验收：三绿 105 passed 0 failed。

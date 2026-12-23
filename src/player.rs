@@ -278,6 +278,11 @@ impl PlayState {
     pub fn edge_wrap(self) -> bool {
         self.wraps_around() || self.cycle != Cycle::Sequential
     }
+    /// 进入「随机生效」态的迁移判据（106-R3：Tab/S 两处 ShuffleTail 触发共用——
+    /// 仅从「无效/关」迁到「生效」才洗尾，切回再切到不重洗已洗的尾部）。
+    pub fn enters_shuffle(self, before: Self) -> bool {
+        !before.effective_shuffle() && self.effective_shuffle()
+    }
 }
 
 /// 当前播放状态：Tab/S（overlay stdin 线程）写、feed/guard 读、启动初始化写
@@ -468,8 +473,8 @@ pub fn spawn_key_reader(
                     }
                     // shuffle 从「无效/关」→「生效」的边界才洗尾部（mpv shuffle 恒
                     // no #26，随机由 ncm 侧洗牌重建 mpv 尾部同序）；不像旧版每次
-                    // 进随机态都重洗——切回再切到不打乱已洗的尾部
-                    if !before.effective_shuffle() && st.effective_shuffle() {
+                    // 进随机态都重洗——切回再切到不打乱已洗的尾部（106-R3 判据共用）
+                    if st.enters_shuffle(before) {
                         nav.lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .push_back(NavCmd::ShuffleTail);
@@ -494,7 +499,7 @@ pub fn spawn_key_reader(
                     let st = PlayState::new(before.cycle, !before.shuffle);
                     set_play_state(st);
                     apply_play_mode(&sock, st, &mut req_id).await;
-                    if !before.effective_shuffle() && st.effective_shuffle() {
+                    if st.enters_shuffle(before) {
                         nav.lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .push_back(NavCmd::ShuffleTail);
@@ -524,11 +529,15 @@ pub fn spawn_key_reader(
                     // 回退键不直接转发 mpv keypress（mpv 沿失效项一路向上跳过
                     // 直到回卷全单）；目标=当前-1 恒在双向保鲜窗口内（免刷新，
                     // 与 guard Goto 窗口内路径等价）——按键线程直跳（m1191）：
-                    // guard 单轮保鲜/续喂可达数十秒，经 nav 队列切曲等不起
-                    req_id += 1;
-                    let pos = ipc_get(&sock, "playlist-pos", req_id)
-                        .await
-                        .and_then(|v| v.as_i64());
+                    // guard 单轮保鲜/续喂可达数十秒，经 nav 队列切曲等不起。
+                    // pos 与 playlist-count 同连接批量取（106-D9：判位与判尾
+                    // 同源 mpv 实况，不再混用 ncm queue.len()）
+                    let batch = req_id;
+                    req_id += 2;
+                    let mut q =
+                        ipc_get_many(&sock, &["playlist-pos", "playlist-count"], batch).await;
+                    let pos = q[0].take().and_then(|v| v.as_i64());
+                    let mcount = q[1].take().and_then(|v| v.as_i64()).unwrap_or(0);
                     match pos {
                         Some(p) if p > 0 => {
                             crate::log::info("key", &format!("◀ 回退 {p}→{}", p - 1));
@@ -545,19 +554,14 @@ pub fn spawn_key_reader(
                         }
                         // 队首（106-B5 拍板）：回卷语义下 ncm 接管跳队尾；
                         // 纯顺序或单曲队列（分批窗口期无处可卷）保持 mpv weak
-                        Some(0) if play_state().edge_wrap() => {
-                            let qlen = queue.read().unwrap_or_else(|e| e.into_inner()).len();
-                            if qlen > 1 {
-                                let p = qlen - 1;
-                                crate::log::info("key", &format!("◀ 回退 0→{p}（回卷）"));
-                                feedback_hold("◀ 回退");
-                                let cmd = serde_json::json!({
-                                    "command": ["playlist-play-index", p]
-                                })
+                        Some(0) if play_state().edge_wrap() && mcount > 1 => {
+                            let p = (mcount - 1) as u64;
+                            crate::log::info("key", &format!("◀ 回退 0→{p}（回卷）"));
+                            feedback_hold("◀ 回退");
+                            let cmd = serde_json::json!({ "command": ["playlist-play-index", p] })
                                 .to_string();
-                                if ipc_send(&sock, &cmd).await.is_ok() {
-                                    feedback_clear_hold();
-                                }
+                            if ipc_send(&sock, &cmd).await.is_ok() {
+                                feedback_clear_hold();
                             }
                         }
                         // 位置未知或非回卷：交回 mpv 默认行为
@@ -573,13 +577,15 @@ pub fn spawn_key_reader(
                     // 双向保鲜窗口内（免刷新，与 guard Goto 窗口内路径等价），
                     // 按键线程直跳（m1191）：guard 单轮保鲜/续喂可达数十秒，
                     // 经 nav 队列切曲等不起
-                    req_id += 1;
-                    let pos = ipc_get(&sock, "playlist-pos", req_id)
-                        .await
-                        .and_then(|v| v.as_i64());
-                    let qlen = queue.read().unwrap_or_else(|e| e.into_inner()).len() as i64;
+                    // pos 与 playlist-count 同连接批量取（106-D9：判位与判尾同源）
+                    let batch = req_id;
+                    req_id += 2;
+                    let mut q =
+                        ipc_get_many(&sock, &["playlist-pos", "playlist-count"], batch).await;
+                    let pos = q[0].take().and_then(|v| v.as_i64());
+                    let mcount = q[1].take().and_then(|v| v.as_i64()).unwrap_or(0);
                     match pos {
-                        Some(p) if p >= 0 && p + 1 < qlen => {
+                        Some(p) if p >= 0 && p + 1 < mcount => {
                             crate::log::info("key", &format!("▶ 下一曲 {p}→{}", p + 1));
                             feedback_hold("▶ 下一曲"); // hold：歌切过去才淡出（m0133）
                             let cmd =
@@ -594,7 +600,7 @@ pub fn spawn_key_reader(
                         }
                         // 队尾（106-B5 拍板）：回卷语义下 ncm 接管回卷队首；
                         // 纯顺序或单曲队列（分批窗口期无处可卷）保持 mpv weak
-                        Some(p) if p >= 0 && qlen > 1 && play_state().edge_wrap() => {
+                        Some(p) if p >= 0 && mcount > 1 && play_state().edge_wrap() => {
                             crate::log::info("key", &format!("▶ 下一曲 {p}→0（回卷）"));
                             feedback_hold("▶ 下一曲");
                             let cmd = serde_json::json!({ "command": ["playlist-play-index", 0] })
@@ -2222,6 +2228,31 @@ mod tests {
                 let st = PlayState::new(cycle, shuffle);
                 let expect = !(cycle == Cycle::Sequential && !shuffle);
                 assert_eq!(st.edge_wrap(), expect, "{cycle:?} shuffle={shuffle}");
+            }
+        }
+    }
+
+    #[test]
+    fn enters_shuffle_only_on_false_to_true() {
+        // 106-R3：ShuffleTail 触发判据——仅「无效/关」→「生效」迁移才洗尾，
+        // 与 cycle×shuffle 8 组合的迁移矩阵一致（Tab/S 两处共用此判据）
+        let states: Vec<PlayState> = [
+            Cycle::Sequential,
+            Cycle::ListLoop,
+            Cycle::SingleLoop,
+            Cycle::Heart,
+        ]
+        .iter()
+        .flat_map(|&c| [false, true].map(|s| PlayState::new(c, s)))
+        .collect();
+        for before in &states {
+            for after in &states {
+                let expect = !before.effective_shuffle() && after.effective_shuffle();
+                assert_eq!(
+                    after.enters_shuffle(*before),
+                    expect,
+                    "before={before:?} after={after:?}"
+                );
             }
         }
     }
