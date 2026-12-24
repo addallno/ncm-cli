@@ -450,7 +450,7 @@ pub fn spawn_key_reader(
                     {
                         Ok(Ok(1)) => {
                             seq.push(slot);
-                            if matches!(slot, b'A' | b'B' | b'C' | b'D') {
+                            if matches!(slot, b'A'..=b'D') {
                                 break;
                             }
                         }
