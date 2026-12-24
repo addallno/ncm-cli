@@ -86,6 +86,10 @@ pub static NAV_NOTIFY: std::sync::LazyLock<tokio::sync::Notify> =
 /// 重建 mpv 尾部（guard 是唯一结构写者，键盘线程只发信号）
 #[derive(Clone, Copy, Debug)]
 pub enum NavCmd {
+    /// 跳转到指定索引：目标链接不新鲜（未在 TTL 内取过址）时按键线程不直跳，
+    /// 交 guard 先 refresh_entry 刷链再定位（120 修复——m1191 删 Goto 后
+    /// 窗口外目标播旧链 403）；新鲜目标仍由按键线程直跳（m1191 提速保留）
+    Goto(usize),
     /// 洗牌尾部重建（S/Tab 切随机生效时；< > 直跳已挪按键线程，m1191）
     ShuffleTail,
     /// 跨心动边界（Tab 切入/切出）：guard 暂存原列表待播（entering=true）或
@@ -390,6 +394,21 @@ impl Drop for RawGuard {
 /// 按键映射为 mpv IPC 命令；mpv 侧配 --input-terminal=no 禁自读，防恢复后双端抢键。
 /// 调用前须先 RawGuard::enable（读到的字节是 raw 模式才不等回车、不回显）
 #[cfg(unix)]
+/// 目标直链是否新鲜：TTL（300s，与 guard refresh_entry 的 TTL 判据同源）
+/// 内取过址即新鲜——< > 按键线程据此决定直跳（快）还是交 Goto 刷链（120）
+pub fn link_fresh(
+    fetched: &std::sync::Mutex<std::collections::HashMap<u64, std::time::Instant>>,
+    id: u64,
+) -> bool {
+    fetched
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&id)
+        .map(|t| t.elapsed() < std::time::Duration::from_secs(300))
+        .unwrap_or(false)
+}
+
+#[allow(clippy::too_many_arguments)] // 8 参：直链时间戳共享表为 120 修复新增
 pub fn spawn_key_reader(
     sock: std::path::PathBuf,
     dl_key: String,
@@ -398,6 +417,9 @@ pub fn spawn_key_reader(
     trash_key: String,
     queue: std::sync::Arc<std::sync::RwLock<Vec<(u64, String, u64)>>>,
     nav: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<NavCmd>>>,
+    // 直链取址时间戳（与 guard refresh_entry TTL 判据同源）：< > 目标在此
+    // TTL 内取过址=新鲜直跳，否则交 Goto 刷链（120：防回退播过期链 403）
+    fetched: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u64, std::time::Instant>>>,
 ) -> tokio::task::JoinHandle<()> {
     use tokio::io::AsyncReadExt;
     tokio::spawn(async move {
@@ -527,45 +549,66 @@ pub fn spawn_key_reader(
                 }
                 b'<' => {
                     // 回退键不直接转发 mpv keypress（mpv 沿失效项一路向上跳过
-                    // 直到回卷全单）；目标=当前-1 恒在双向保鲜窗口内（免刷新，
-                    // 与 guard Goto 窗口内路径等价）——按键线程直跳（m1191）：
-                    // guard 单轮保鲜/续喂可达数十秒，经 nav 队列切曲等不起。
-                    // pos 与 playlist-count 同连接批量取（106-D9：判位与判尾
-                    // 同源 mpv 实况，不再混用 ncm queue.len()）
+                    // 直到回卷全单）。pos 与 playlist-count 同连接批量取（106-D9：
+                    // 判位与判尾同源 mpv 实况）。目标链新鲜（TTL 内取过址）→
+                    // 按键线程直跳（m1191 提速保留）；不新鲜/索引失步 →
+                    // NavCmd::Goto 交 guard 先刷链再定位（120：m1191 删 Goto 后
+                    // 窗口外目标播旧链 403——回卷跨端、连按退远、保鲜轮拖延均踩）
                     let batch = req_id;
                     req_id += 2;
                     let mut q =
                         ipc_get_many(&sock, &["playlist-pos", "playlist-count"], batch).await;
                     let pos = q[0].take().and_then(|v| v.as_i64());
                     let mcount = q[1].take().and_then(|v| v.as_i64()).unwrap_or(0);
-                    match pos {
-                        Some(p) if p > 0 => {
-                            crate::log::info("key", &format!("◀ 回退 {p}→{}", p - 1));
-                            feedback_hold("◀ 回退"); // hold：歌切过去才淡出（m0133）
-                            let cmd =
-                                serde_json::json!({ "command": ["playlist-play-index", p - 1] })
-                                    .to_string();
-                            if ipc_send(&sock, &cmd).await.is_ok() {
-                                // 指令送达即淡出（与 guard Goto 成功路径同语义）
-                                feedback_clear_hold();
-                            }
-                            // 发送失败不回退 mpv：guard 下轮读到未变 pos 自然继续，
-                            // 罕见的目标漂移由对账校准
-                        }
-                        // 队首（106-B5 拍板）：回卷语义下 ncm 接管跳队尾；
-                        // 纯顺序或单曲队列（分批窗口期无处可卷）保持 mpv weak
-                        Some(0) if play_state().edge_wrap() && mcount > 1 => {
-                            let p = (mcount - 1) as u64;
-                            crate::log::info("key", &format!("◀ 回退 0→{p}（回卷）"));
-                            feedback_hold("◀ 回退");
-                            let cmd = serde_json::json!({ "command": ["playlist-play-index", p] })
-                                .to_string();
-                            if ipc_send(&sock, &cmd).await.is_ok() {
-                                feedback_clear_hold();
-                            }
-                        }
+                    let target: Option<i64> = match pos {
+                        Some(p) if p > 0 => Some(p - 1),
+                        // 队首（106-B5 拍板）：回卷语义下接管跳队尾；
+                        // 纯顺序或单曲队列保持 mpv weak
+                        Some(0) if play_state().edge_wrap() && mcount > 1 => Some(mcount - 1),
                         // 位置未知或非回卷：交回 mpv 默认行为
-                        _ => {
+                        _ => None,
+                    };
+                    match target {
+                        Some(t) => {
+                            // 目标 id 经 ncm queue 取（mpv/ncm 失步时 id 拿不到
+                            // 按不新鲜走 Goto，由 guard 对账校准）
+                            let id = queue
+                                .read()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get(t as usize)
+                                .map(|(id, _, _)| *id);
+                            let fresh = id.map(|id| link_fresh(&fetched, id)).unwrap_or(false);
+                            let wrapped = pos == Some(0); // 0→队尾回卷臂
+                            let tag = if wrapped { "（回卷）" } else { "" };
+                            if fresh {
+                                crate::log::info(
+                                    "key",
+                                    &format!("◀ 回退 {p}→{t}{tag}", p = pos.unwrap()),
+                                );
+                                feedback_hold("◀ 回退"); // hold：歌切过去才淡出（m0133）
+                                let cmd = serde_json::json!({
+                                    "command": ["playlist-play-index", t]
+                                })
+                                .to_string();
+                                if ipc_send(&sock, &cmd).await.is_ok() {
+                                    // 指令送达即淡出（与 guard Goto 成功路径同语义）
+                                    feedback_clear_hold();
+                                }
+                                // 发送失败不回退 mpv：guard 下轮读到未变 pos
+                                // 自然继续，罕见漂移由对账校准
+                            } else {
+                                crate::log::info(
+                                    "key",
+                                    &format!("◀ 回退 →goto {t}{tag}（链不新鲜，交 guard 刷链）"),
+                                );
+                                feedback_hold("◀ 回退"); // guard 刷完跳了才淡出
+                                nav.lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .push_back(NavCmd::Goto(t as usize));
+                                NAV_NOTIFY.notify_one();
+                            }
+                        }
+                        None => {
                             let cmd = serde_json::json!({"command": ["keypress", "<"]}).to_string();
                             let _ = ipc_send(&sock, &cmd).await;
                         }
@@ -573,44 +616,63 @@ pub fn spawn_key_reader(
                 }
                 b'>' => {
                     // 下一首同样接管（与 < 对称）：直接转发会让 mpv playlist-next
-                    // 播未保鲜的过期直链（403 失败致队列错乱）——目标=当前+1 恒在
-                    // 双向保鲜窗口内（免刷新，与 guard Goto 窗口内路径等价），
-                    // 按键线程直跳（m1191）：guard 单轮保鲜/续喂可达数十秒，
-                    // 经 nav 队列切曲等不起
-                    // pos 与 playlist-count 同连接批量取（106-D9：判位与判尾同源）
+                    // 播未保鲜的过期直链（403 失败致队列错乱）。pos/count 同连接
+                    // 批量取（106-D9 同源）。目标新鲜 → 按键线程直跳（m1191 提速
+                    // 保留）；不新鲜 → NavCmd::Goto 交 guard 先刷链再定位（120）
                     let batch = req_id;
                     req_id += 2;
                     let mut q =
                         ipc_get_many(&sock, &["playlist-pos", "playlist-count"], batch).await;
                     let pos = q[0].take().and_then(|v| v.as_i64());
                     let mcount = q[1].take().and_then(|v| v.as_i64()).unwrap_or(0);
-                    match pos {
-                        Some(p) if p >= 0 && p + 1 < mcount => {
-                            crate::log::info("key", &format!("▶ 下一曲 {p}→{}", p + 1));
-                            feedback_hold("▶ 下一曲"); // hold：歌切过去才淡出（m0133）
-                            let cmd =
-                                serde_json::json!({ "command": ["playlist-play-index", p + 1] })
-                                    .to_string();
-                            if ipc_send(&sock, &cmd).await.is_ok() {
-                                // 指令送达即淡出（与 guard Goto 成功路径同语义）
-                                feedback_clear_hold();
-                            }
-                            // 发送失败不回退 mpv：guard 下轮读到未变 pos 自然继续，
-                            // 罕见的目标漂移由对账校准
-                        }
-                        // 队尾（106-B5 拍板）：回卷语义下 ncm 接管回卷队首；
-                        // 纯顺序或单曲队列（分批窗口期无处可卷）保持 mpv weak
-                        Some(p) if p >= 0 && mcount > 1 && play_state().edge_wrap() => {
-                            crate::log::info("key", &format!("▶ 下一曲 {p}→0（回卷）"));
-                            feedback_hold("▶ 下一曲");
-                            let cmd = serde_json::json!({ "command": ["playlist-play-index", 0] })
+                    let target: Option<i64> = match pos {
+                        Some(p) if p >= 0 && p + 1 < mcount => Some(p + 1),
+                        // 队尾（106-B5 拍板）：回卷语义下接管回卷队首；
+                        // 纯顺序或单曲队列保持 mpv weak
+                        Some(p) if p >= 0 && mcount > 1 && play_state().edge_wrap() => Some(0),
+                        // 位置未知或非回卷：交回 mpv 默认行为
+                        _ => None,
+                    };
+                    match target {
+                        Some(t) => {
+                            let id = queue
+                                .read()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get(t as usize)
+                                .map(|(id, _, _)| *id);
+                            let fresh = id.map(|id| link_fresh(&fetched, id)).unwrap_or(false);
+                            // p>0 时 t=0 只可能是回卷臂（正常臂 t=p+1≥1）
+                            let wrapped = t == 0 && pos.map(|p| p > 0).unwrap_or(false);
+                            let tag = if wrapped { "（回卷）" } else { "" };
+                            if fresh {
+                                crate::log::info(
+                                    "key",
+                                    &format!("▶ 下一曲 {p}→{t}{tag}", p = pos.unwrap_or(-1)),
+                                );
+                                feedback_hold("▶ 下一曲"); // hold：歌切过去才淡出（m0133）
+                                let cmd = serde_json::json!({
+                                    "command": ["playlist-play-index", t]
+                                })
                                 .to_string();
-                            if ipc_send(&sock, &cmd).await.is_ok() {
-                                feedback_clear_hold();
+                                if ipc_send(&sock, &cmd).await.is_ok() {
+                                    // 指令送达即淡出（与 guard Goto 成功路径同语义）
+                                    feedback_clear_hold();
+                                }
+                                // 发送失败不回退 mpv：guard 下轮读到未变 pos
+                                // 自然继续，罕见漂移由对账校准
+                            } else {
+                                crate::log::info(
+                                    "key",
+                                    &format!("▶ 下一曲 →goto {t}{tag}（链不新鲜，交 guard 刷链）"),
+                                );
+                                feedback_hold("▶ 下一曲");
+                                nav.lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .push_back(NavCmd::Goto(t as usize));
+                                NAV_NOTIFY.notify_one();
                             }
                         }
-                        // 位置未知或非回卷：交回 mpv 默认行为（不回卷）
-                        _ => {
+                        None => {
                             let cmd = serde_json::json!({"command": ["keypress", ">"]}).to_string();
                             let _ = ipc_send(&sock, &cmd).await;
                         }
@@ -2255,5 +2317,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// 120：link_fresh 是 < > 直跳/Goto 分派的判据——与 refresh_entry TTL
+    /// （300s）同源：未取过址/超 TTL → 不新鲜（走 Goto 刷链）；TTL 内 → 直跳
+    #[test]
+    fn link_fresh_matches_ttl_boundary() {
+        let m: std::sync::Mutex<std::collections::HashMap<u64, std::time::Instant>> =
+            std::sync::Mutex::new(std::collections::HashMap::new());
+        // 未取过址：不新鲜
+        assert!(!super::link_fresh(&m, 1));
+        // 刚取过址：新鲜
+        m.lock().unwrap().insert(1, std::time::Instant::now());
+        assert!(super::link_fresh(&m, 1));
+        // 超 TTL（301s 前取过）：不新鲜
+        m.lock().unwrap().insert(
+            2,
+            std::time::Instant::now() - std::time::Duration::from_secs(301),
+        );
+        assert!(!super::link_fresh(&m, 2));
+        // TTL 边界内（299s 前）：新鲜
+        m.lock().unwrap().insert(
+            3,
+            std::time::Instant::now() - std::time::Duration::from_secs(299),
+        );
+        assert!(super::link_fresh(&m, 3));
+        // 本地文件/未知 id 与已知 id 互不干扰
+        assert!(!super::link_fresh(&m, 999));
     }
 }

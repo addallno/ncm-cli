@@ -96,3 +96,12 @@
     验收：冒烟 `模式  列表循环` + `▶ 1→0（回卷）`（mcount=2 窗口期 D9 实证）+ `◀ 0→2（回卷）`。
 14. **结论记录**：B8/R5/D1/D3/D4/D5/D6 关闭（理由入 TODO）、R6/D8 留待、B7 快速按键漏计限制记录。
     验收：三绿 105 passed 0 failed。
+
+## 120（2026-12-24：回退/回卷播过期链 403 修复）
+
+1. **Phase 1 根因**：git 实锤 `a1ebe31`（回退跳转同步刷链）被 `14bd9f3` m1191（直跳免刷新+删 Goto）移除；复现=回卷到窗口外目标零 refresh 调用；用户设备 403 实况。验收：`git log -S 回退跳转` + 复现日志。
+2. **共享时间戳表**：`url_fetched` guard 局部 → `Arc<Mutex<HashMap>`（guard 参数、refresh_entry TTL 读写、SPAWN1/SPAWN2 创建点）。验收：cargo check。
+3. **link_fresh + 按键分派**：`player::link_fresh`（TTL 300s 同源）；`<`/`>` 算 target 后 fresh 直跳 / miss push `NavCmd::Goto`。验收：`link_fresh_matches_ttl_boundary` 绿。
+4. **guard Goto 分支**：恒 refresh_entry → playlist-play-index → feedback_clear_hold → navigated 自唤醒。验收：cargo check。
+5. **开播初期不回归**：guard 启动全量入队曲 or_insert(now) + feed 续入写 map（防 map 空走 Goto 撞首轮重活 34s）。验收：实弹开播 42s 回退直跳。
+6. **三绿 + 实弹两路径**：直跳（开播回退/回卷）+ Goto（TTL 过期回退），全程零 403。验收：106 passed / Failed to open=0。

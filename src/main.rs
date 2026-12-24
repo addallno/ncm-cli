@@ -3229,6 +3229,11 @@ async fn run(cli: Cli) -> Result<i32> {
                 let nav: std::sync::Arc<
                     std::sync::Mutex<std::collections::VecDeque<player::NavCmd>>,
                 > = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+                // 直链取址时间戳共享表（120）：按键线程 < > 新鲜度判据与
+                // guard refresh_entry TTL 同源
+                let fetched: std::sync::Arc<
+                    std::sync::Mutex<std::collections::HashMap<u64, std::time::Instant>>,
+                > = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
                 // 键盘接管：raw 模式就绪才接管（非 TTY 场景按键本就到不了）
                 let key_reader = raw_guard.as_ref().map(|_| {
                     player::spawn_key_reader(
@@ -3239,6 +3244,7 @@ async fn run(cli: Cli) -> Result<i32> {
                         config::play_trash_key(),
                         queue.clone(),
                         nav.clone(),
+                        fetched.clone(),
                     )
                 });
                 let handle = Some(tokio::spawn(guard_loop(
@@ -3259,6 +3265,7 @@ async fn run(cli: Cli) -> Result<i32> {
                     quick_tasks.clone(),
                     liked.clone(),
                     nav.clone(),
+                    fetched.clone(),
                     play_limit,
                 )));
                 (handle, key_reader, Some(quick_tasks))
@@ -3499,6 +3506,15 @@ async fn run(cli: Cli) -> Result<i32> {
                             > = std::sync::Arc::new(std::sync::Mutex::new(
                                 std::collections::VecDeque::new(),
                             ));
+                            // 直链取址时间戳共享表（120）：重试重建用新表——
+                            // 剩余曲刚全量重取，map miss 只多走一次 Goto 快速路径
+                            let fetched: std::sync::Arc<
+                                std::sync::Mutex<
+                                    std::collections::HashMap<u64, std::time::Instant>,
+                                >,
+                            > = std::sync::Arc::new(std::sync::Mutex::new(
+                                std::collections::HashMap::new(),
+                            ));
                             key_reader = raw_guard.as_ref().map(|_| {
                                 player::spawn_key_reader(
                                     sock.clone(),
@@ -3508,6 +3524,7 @@ async fn run(cli: Cli) -> Result<i32> {
                                     config::play_trash_key(),
                                     queue.clone(),
                                     nav.clone(),
+                                    fetched.clone(),
                                 )
                             });
                             guard_handle = Some(tokio::spawn(guard_loop(
@@ -3530,6 +3547,7 @@ async fn run(cli: Cli) -> Result<i32> {
                                 }),
                                 liked.clone(),
                                 nav.clone(),
+                                fetched.clone(),
                                 play_limit,
                             )));
                         }
@@ -4684,14 +4702,19 @@ async fn refresh_entry(
     abs: usize,
     old: &PlaySrc,
     count: u64,
-    fetched_at: &mut std::collections::HashMap<u64, std::time::Instant>,
+    fetched_at: &std::sync::Arc<
+        std::sync::Mutex<std::collections::HashMap<u64, std::time::Instant>>,
+    >,
 ) -> RefreshResult {
     let PlaySrc::Url(old_url) = old else {
         return RefreshResult::Same; // 本地文件无过期问题
     };
     // TTL：5 分钟内取过址直接跳过——链接 ~10min 才过期，60s 窗口重刷
-    // 同一曲 10-40 次约 90% 是浪费（暂停长队列更是一轮 Θ(n) 串行取址饱和）
+    // 同一曲 10-40 次约 90% 是浪费（暂停长队列更是一轮 Θ(n) 串行取址饱和）。
+    // 共享 map（120）：按键线程 link_fresh 读同一份判 < > 直跳还是走 Goto
     if fetched_at
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .get(&id)
         .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(300))
     {
@@ -4756,7 +4779,10 @@ async fn refresh_entry(
     if let Some(slot) = srcs.write().unwrap_or_else(|e| e.into_inner()).get_mut(abs) {
         *slot = PlaySrc::Url(new_url);
     }
-    fetched_at.insert(id, std::time::Instant::now()); // 换链成功记时间戳，TTL 内免重取
+    fetched_at
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id, std::time::Instant::now()); // 换链成功记时间戳，TTL 内免重取
     RefreshResult::Replaced
 }
 
@@ -4800,6 +4826,9 @@ async fn guard_loop(
     quick: std::sync::Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     liked: player::SharedLiked,
     nav: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<player::NavCmd>>>,
+    // 直链取址时间戳共享表（120）：refresh_entry TTL 判据 + 按键线程 < > 新鲜度
+    // 判据同源——不新鲜的目标经 Goto 刷链再跳，防回退播过期链 403
+    fetched: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u64, std::time::Instant>>>,
     play_limit: usize, // -n 封顶总播放：0=不封顶（心动/漫游无限流），>0=达量停
 ) {
     let wanted_flac = matches!(quality.as_str(), "lossless" | "hires");
@@ -4812,6 +4841,22 @@ async fn guard_loop(
         .iter()
         .map(|(id, _, _)| *id)
         .collect();
+    // 入队即取过址：已入队曲全量记取址时间戳（120）——开播初期 < > 目标
+    // fresh 直跳，不再因 map 空走 Goto 撞首轮重活（34s+，m1191①修过的痛点）；
+    // TTL 从 guard 启动算（与入队取址时刻误差秒级，300s 内安全）；or_insert
+    // 不覆盖后续 refresh_entry 写入的精确时间戳
+    {
+        let ids: Vec<u64> = queue
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(id, _, _)| *id)
+            .collect();
+        let mut f = fetched.lock().unwrap_or_else(|e| e.into_inner());
+        for id in ids {
+            f.entry(id).or_insert_with(std::time::Instant::now);
+        }
+    }
     seen.extend(
         pending
             .lock()
@@ -4831,9 +4876,8 @@ async fn guard_loop(
     let mut last_refresh = tokio::time::Instant::now() - std::time::Duration::from_secs(60);
     let mut last_back = tokio::time::Instant::now(); // 播放中前 3 首回退预热计时
     let mut refresh_supported = true; // mpv 不支持 insert-at 时关闭暂停刷新（提示一次）
-                                      // 曲 id → 最近取址时刻：refresh_entry TTL 判据（5min 内免重取）
-    let mut url_fetched: std::collections::HashMap<u64, std::time::Instant> =
-        std::collections::HashMap::new();
+                                      // 曲 id → 最近取址时刻：已提升为 guard 参数 fetched（共享，
+                                      // 120——按键线程 link_fresh 同源读取判 < > 直跳/Goto）
     let mut desynced = false; // 队列漂移（count 不等/修复失败）：短路换链与保鲜，对齐即清
     let mut repair_fails: u32 = 0; // 连续修复失败计数：>5 转静默（保自愈重试不刷屏）
     let mut last_repair_at = tokio::time::Instant::now() - std::time::Duration::from_secs(60); // 上次修复尝试时刻：失败态指数退避基准
@@ -4919,6 +4963,61 @@ async fn guard_loop(
         };
         for cmd in navs {
             match cmd {
+                player::NavCmd::Goto(abs) => {
+                    // 120：目标链不新鲜（按键线程 link_fresh miss）时先刷再跳——
+                    // m1191 删 Goto 后窗口外目标（回卷跨端/连按退远/保鲜轮拖延）
+                    // 播旧链 403 且单曲 403 无重试。按键侧已按 TTL 精确判过，
+                    // 走到这里的都刷：TTL 命中/本地文件 refresh_entry 快速返回
+                    let cur = pos as usize;
+                    log::info("nav", &format!("goto {abs}（当前 {cur}，刷链后定位）"));
+                    let (id, old) = {
+                        let q = queue.read().unwrap_or_else(|e| e.into_inner());
+                        let s = srcs.read().unwrap_or_else(|e| e.into_inner());
+                        match q.get(abs).zip(s.get(abs)) {
+                            Some(((id, _, _), sc)) => (*id, sc.clone()),
+                            None => continue, // 索引失步：对账下轮校准
+                        }
+                    };
+                    if !desynced {
+                        match refresh_entry(
+                            &sock,
+                            &ncm,
+                            vip_ncm.as_ref(),
+                            &quality,
+                            wanted_flac,
+                            &srcs,
+                            &mut req_id,
+                            id,
+                            abs,
+                            &old,
+                            count,
+                            &fetched,
+                        )
+                        .await
+                        {
+                            RefreshResult::Unsupported => {
+                                refresh_supported = false;
+                                player::toast("mpv不支持insert-at，链接保鲜停用");
+                            }
+                            RefreshResult::Desync => {
+                                desynced = true;
+                                player::toast("队列不同步（索引漂移），暂停换链");
+                            }
+                            _ => {}
+                        }
+                    }
+                    // 换新失败也照常定位：旧链接未必已到过期时刻，能放就放
+                    let cmd =
+                        serde_json::json!({"command": ["playlist-play-index", abs]}).to_string();
+                    if player::ipc_send(&sock, &cmd).await.is_err() {
+                        log::warn("nav", &format!("playlist-play-index {abs} 发送失败"));
+                    } else {
+                        // 刷+跳完成：按键 hold（◀ 回退/▶ 下一曲）此刻淡出（m0133）
+                        player::feedback_clear_hold();
+                    }
+                    navigated = true;
+                    continue;
+                }
                 player::NavCmd::HeartSwitch { entering } => {
                     // 106-B1/B2：跨心动边界的待播列表暂存/恢复（可逆）。
                     // 进入：pending（原列表未播部分）整体移入 stash，清空后由
@@ -5305,7 +5404,7 @@ async fn guard_loop(
                     abs,
                     &old,
                     count,
-                    &mut url_fetched,
+                    &fetched,
                 )
                 .await
                 {
@@ -5362,7 +5461,7 @@ async fn guard_loop(
                     abs,
                     &old,
                     count,
-                    &mut url_fetched,
+                    &fetched,
                 )
                 .await
                 {
@@ -5464,6 +5563,15 @@ async fn guard_loop(
                     (url.clone(), PlaySrc::Url(url), lyric)
                 }
             };
+            // 续入即取过址：记时间戳（120）——续入曲稍后被回退时 fresh 直跳，
+            // 不再因 map miss 走 Goto 冗余重取（局部 fetched 已出作用域，
+            // 此处可见的是 guard 参数共享表）
+            if matches!(out_src, PlaySrc::Url(_)) {
+                fetched
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(t.id, std::time::Instant::now());
+            }
             // 歌词（超时/失败留空，底行 label 占位照常）
             let lines = lyric_res
                 .ok()
