@@ -389,11 +389,6 @@ impl Drop for RawGuard {
     }
 }
 
-/// 播放期键盘接管：mpv 的 terminal input 在当前环境不初始化（不读 tty、不设 raw，
-/// 键入字符仅被内核回显后遭歌词 overlay 擦除），故由 ncm 独占 stdin（raw+noecho），
-/// 按键映射为 mpv IPC 命令；mpv 侧配 --input-terminal=no 禁自读，防恢复后双端抢键。
-/// 调用前须先 RawGuard::enable（读到的字节是 raw 模式才不等回车、不回显）
-#[cfg(unix)]
 /// 目标直链是否新鲜：TTL（300s，与 guard refresh_entry 的 TTL 判据同源）
 /// 内取过址即新鲜——< > 按键线程据此决定直跳（快）还是交 Goto 刷链（120）
 pub fn link_fresh(
@@ -408,6 +403,11 @@ pub fn link_fresh(
         .unwrap_or(false)
 }
 
+/// 播放期键盘接管：mpv 的 terminal input 在当前环境不初始化（不读 tty、不设 raw，
+/// 键入字符仅被内核回显后遭歌词 overlay 擦除），故由 ncm 独占 stdin（raw+noecho），
+/// 按键映射为 mpv IPC 命令；mpv 侧配 --input-terminal=no 禁自读，防恢复后双端抢键。
+/// 调用前须先 RawGuard::enable（读到的字节是 raw 模式才不等回车、不回显）
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)] // 8 参：直链时间戳共享表为 120 修复新增
 pub fn spawn_key_reader(
     sock: std::path::PathBuf,
